@@ -764,7 +764,7 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserSession {
                                 libyuv_FilterMode_kFilterNone,
                             );
 
-                            let compressed_alpha = lz4_compress::compress(&alpha);
+                            let compressed_alpha = lz4_flex::block::compress(&alpha);
 
                             println!(
                                 "alpha original length {}, lz4-compressed {} bytes, elapsed time {:?}",
@@ -1077,7 +1077,7 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserSession {
                                         let data = csv.as_bytes();
                                         let original_size = data.len();
 
-                                        let compressed_csv = lz4_compress::compress(&data);
+                                        let compressed_csv = lz4_flex::block::compress(&data);
                                         let compressed_size = compressed_csv.len();
 
                                         println!(
@@ -1936,7 +1936,7 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserSession {
                                         libyuv_FilterMode_kFilterNone,
                                     );
 
-                                    let compressed_alpha = lz4_compress::compress(&alpha);
+                                    let compressed_alpha = lz4_flex::block::compress(&alpha);
 
                                     println!(
                                         "alpha original length {}, lz4-compressed {} bytes, elapsed time {:?}",
@@ -2847,7 +2847,7 @@ lazy_static! {
 static LOG_DIRECTORY: &'static str = "LOGS";
 
 static SERVER_STRING: &'static str = "FITSWebQL v4.5.13";
-static VERSION_STRING: &'static str = "R/SV2026-12-16.0";
+static VERSION_STRING: &'static str = "R/SV2026-12-16.1";
 static WASM_STRING: &'static str = "WASM2025-01-20.0";
 static FPZIP_STRING: &'static str = "WASM2025-01-20.0";
 

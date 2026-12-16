@@ -1169,7 +1169,7 @@ export LIBCLANG_PATH=/opt/llvm-3.9.0/lib64
 
             self.resize_and_invert(&self.mask, &mut alpha, w, h, libyuv_FilterMode_kFilterNone);
 
-            let compressed_alpha = lz4_compress::compress(&alpha);
+            let compressed_alpha = lz4_flex::block::compress(&alpha);
 
             let stop = precise_time::precise_time_ns();
 
@@ -1517,7 +1517,7 @@ export LIBCLANG_PATH=/opt/llvm-3.9.0/lib64
 
             self.resize_and_invert(&self.mask, &mut alpha, w, h, libyuv_FilterMode_kFilterNone);
 
-            let compressed_alpha = lz4_compress::compress(&alpha);
+            let compressed_alpha = lz4_flex::block::compress(&alpha);
 
             let stop = precise_time::precise_time_ns();
 

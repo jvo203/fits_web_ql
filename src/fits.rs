@@ -22,7 +22,6 @@ use std::time::Instant;
 use std::time::SystemTime;
 use std::{mem, ptr};
 
-use lz4_compress;
 use uuid::Uuid;
 use wincode::config::Configuration;
 use wincode_derive::SchemaWrite;
@@ -974,7 +973,10 @@ impl FITS {
                                                 zfp_frame.rate,
                                             ) {
                                                 Ok(mut array) => {
-                                                    match lz4_compress::decompress(&zfp_frame.mask)
+                                                    match lz4_flex::block::decompress(
+                                                        &zfp_frame.mask,
+                                                        self.width * self.height,
+                                                    )
                                                     {
                                                         Ok(mask) => {
                                                             //parallel data processing
@@ -1462,7 +1464,7 @@ impl FITS {
 
         //compress the FITS header
         /*if !header.is_empty() {
-            fits.compressed_header = lz4_compress::compress(&header);
+            fits.compressed_header = lz4_flex::block::compress(&header);
             println!("FITS header length {}, lz4-compressed {} bytes", header.len(), fits.compressed_header.len());
         }*/
 
@@ -6175,7 +6177,7 @@ impl FITS {
 
             self.resize_and_invert(&self.mask, &mut alpha, w, h, libyuv_FilterMode_kFilterNone);
 
-            let compressed_alpha = lz4_compress::compress(&alpha);
+            let compressed_alpha = lz4_flex::block::compress(&alpha);
 
             println!(
                 "alpha original length {}, lz4-compressed {} bytes, elapsed time {:?}",
@@ -6501,7 +6503,7 @@ impl FITS {
             }
         };
 
-        let alpha = lz4_compress::compress(&mask);
+        let alpha = lz4_flex::block::compress(&mask);
 
         match method {
             Codec::VPX => match self.make_vpx_viewport(dimx as u32, dimy as u32, &y) {
@@ -8337,7 +8339,7 @@ impl FITS {
                 if res {
                     let zfp_frame = ZFPMaskedArray {
                         array: buffer[0..zfpsize as usize].to_vec(),
-                        mask: lz4_compress::compress(&mask),
+                        mask: lz4_flex::block::compress(&mask),
                         frame_min: frame_min,
                         frame_max: frame_max,
                         //precision: precision,
@@ -13085,4 +13087,53 @@ fn logistic_regression_classifier(slot: &Vec<f64>) -> i32 {
     }
 
     return 0;
+}
+
+#[cfg(test)]
+mod lz4_tests {
+    // the same 40x24 mask as used to produce LEGACY_MASK: an ellipse of valid pixels (255),
+    // invalid (0) borders and a few speckles
+    fn mask() -> Vec<u8> {
+        let (w, h) = (40usize, 24usize);
+        let mut m = vec![0u8; w * h];
+
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f64 - 19.5) / 20.0;
+                let dy = (y as f64 - 11.5) / 12.0;
+                let speckle = (x * 7 + y * 13) % 53 == 0;
+                m[y * w + x] = if (dx * dx + dy * dy <= 1.0) ^ speckle { 255 } else { 0 };
+            }
+        }
+
+        m
+    }
+
+    // mask() compressed by the former lz4-compress 0.1.1 crate, as found in existing ZFP cache files
+    const LEGACY_MASK: [u8; 238] = [
+        40, 255, 0, 1, 0, 23, 255, 1, 0, 0, 16, 0, 15, 1, 0, 1, 0, 28, 0, 12, 1, 0, 0, 24, 0, 35,
+        0, 0, 7, 0, 1, 1, 0, 0, 22, 0, 3, 1, 0, 8, 12, 0, 7, 35, 0, 0, 11, 0, 0, 18, 0, 15, 1, 0,
+        5, 0, 36, 0, 2, 1, 0, 0, 14, 0, 15, 1, 0, 9, 2, 76, 0, 15, 39, 0, 0, 12, 19, 0, 0, 38, 0,
+        30, 0, 23, 0, 14, 1, 0, 1, 39, 0, 15, 1, 0, 17, 15, 40, 0, 5, 12, 23, 0, 3, 16, 0, 3, 7, 0,
+        15, 1, 0, 73, 15, 99, 0, 4, 15, 23, 0, 4, 15, 1, 0, 57, 9, 99, 0, 6, 13, 0, 6, 10, 0, 15,
+        1, 0, 0, 15, 64, 1, 5, 12, 1, 0, 15, 145, 1, 11, 5, 28, 0, 0, 224, 1, 5, 13, 0, 6, 23, 0,
+        12, 1, 0, 0, 38, 0, 8, 41, 0, 15, 1, 0, 4, 0, 36, 0, 2, 1, 0, 0, 14, 0, 15, 1, 0, 2, 0, 78,
+        2, 9, 1, 0, 0, 21, 0, 1, 23, 0, 11, 1, 0, 0, 28, 0, 10, 1, 0, 0, 22, 0, 12, 1, 0, 0, 24, 0,
+        15, 1, 0, 1, 0, 28, 0, 4, 1, 0, 0, 16, 0, 0, 19, 0, 0, 5, 0, 32, 0, 0,
+    ];
+
+    #[test]
+    fn decodes_masks_written_by_lz4_compress() {
+        let mask = mask();
+        let decoded = lz4_flex::block::decompress(&LEGACY_MASK, mask.len()).unwrap();
+        assert_eq!(decoded, mask);
+    }
+
+    #[test]
+    fn round_trips_masks() {
+        for mask in [mask(), vec![0u8; 4096 * 4096], vec![255u8; 1], vec![255u8; 13]] {
+            let compressed = lz4_flex::block::compress(&mask);
+            assert_eq!(lz4_flex::block::decompress(&compressed, mask.len()).unwrap(), mask);
+        }
+    }
 }

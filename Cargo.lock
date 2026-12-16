@@ -463,12 +463,6 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "byteorder"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fc10e8cc6b2580fda3f36eb6dc5316657f812a3df879a44a66fc9f0fdbc4855"
-
-[[package]]
-name = "byteorder"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
@@ -953,7 +947,7 @@ dependencies = [
  "actix-web-actors",
  "atomic",
  "bindgen 0.73.2",
- "byteorder 1.5.1",
+ "byteorder",
  "bytes",
  "bzip2",
  "curl",
@@ -970,7 +964,7 @@ dependencies = [
  "libvpx-native-sys",
  "log",
  "lttb",
- "lz4-compress",
+ "lz4_flex",
  "metadeps",
  "mimalloc",
  "num",
@@ -1759,13 +1753,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "abfc750d3204167b4b1092f1c7ee3ddab3f3419627e2b0f8417bbdf2030b2448"
 
 [[package]]
-name = "lz4-compress"
-version = "0.1.1"
+name = "lz4_flex"
+version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f966533a922a9bba9e95e594c1fdb3b9bf5fdcdb11e37e51ad84cd76e468b91"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 dependencies = [
- "byteorder 0.5.3",
- "quick-error",
+ "twox-hash",
 ]
 
 [[package]]
@@ -2212,7 +2205,7 @@ version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4ec4b80060f033312b99b6874025d9503d2af87aef2dd4c516e253fbfcdada7"
 dependencies = [
- "byteorder 1.5.1",
+ "byteorder",
  "libc",
  "winapi",
 ]
@@ -2238,7 +2231,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66fa7b6325c7a79f4910bff926c57c858fd5fcd64ce0d8e8da19ab0719466ce0"
 dependencies = [
  "base64",
- "byteorder 1.5.1",
+ "byteorder",
  "bytes",
  "fallible-iterator 0.2.0",
  "hmac",
@@ -2313,12 +2306,6 @@ dependencies = [
  "ar_archive_writer",
  "cc",
 ]
-
-[[package]]
-name = "quick-error"
-version = "1.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1d01941d82fa2ab50be1e79e6714289dd7cde78eba4c074bc5a4374f650dfe0"
 
 [[package]]
 name = "quote"
@@ -2927,7 +2914,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe2abe36f278f336bb3c4204c0e700afe15769872a68df39d4c1351e33a2cf69"
 dependencies = [
  "async-trait",
- "byteorder 1.5.1",
+ "byteorder",
  "bytes",
  "fallible-iterator 0.2.0",
  "futures-channel",
@@ -2995,6 +2982,12 @@ name = "tracing-core"
 version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"
