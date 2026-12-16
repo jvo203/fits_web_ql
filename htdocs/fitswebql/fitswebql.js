@@ -1,5 +1,5 @@
 function get_js_version() {
-    return "JS2026-10-19.0";
+    return "JS2026-12-16.0";
 }
 
 const wasm_supported = (() => {
@@ -289,7 +289,7 @@ function get_velocity_bounds(vel_start, vel_end, fitsData) {
     }
     else {
         _frame_start = Math.round((vel_hi - vel_start) / (vel_hi - vel_lo) * (fitsData.depth - 1));
-        _frame_end = roundf((vel_hi - vel_end) / (vel_hi - vel_lo) * (fitsData.depth - 1));
+        _frame_end = Math.round((vel_hi - vel_end) / (vel_hi - vel_lo) * (fitsData.depth - 1));
     };
 
     if (_frame_end < _frame_start) {
