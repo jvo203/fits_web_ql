@@ -1,5 +1,5 @@
 function get_js_version() {
-    return "JS2026-12-16.0";
+    return "JS2026-12-16.1";
 }
 
 const wasm_supported = (() => {
