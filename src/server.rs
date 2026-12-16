@@ -2,11 +2,11 @@ use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono;
 use std;
 use std::time::Duration;
 use std::time::SystemTime;
-use timer;
+
+use crate::scheduler::{Guard, Scheduler};
 
 use actix::*;
 #[cfg(target_os = "linux")]
@@ -19,12 +19,12 @@ use crate::fits::FITSCACHE;
 use crate::fits::IMAGECACHE;
 
 #[cfg(feature = "jvo")]
-const GARBAGE_COLLECTION_TIMEOUT: i64 = 60 * 60; //[s]; a dataset inactivity timeout//was 60
+const GARBAGE_COLLECTION_TIMEOUT: u64 = 60 * 60; //[s]; a dataset inactivity timeout//was 60
 
 #[cfg(not(feature = "jvo"))]
-const GARBAGE_COLLECTION_TIMEOUT: i64 = 10; //[s]; a dataset inactivity timeout
+const GARBAGE_COLLECTION_TIMEOUT: u64 = 10; //[s]; a dataset inactivity timeout
 
-const ORPHAN_GARBAGE_COLLECTION_TIMEOUT: i64 = 60 * 60; //[s]; a dataset inactivity timeout; was 60 * 60
+const ORPHAN_GARBAGE_COLLECTION_TIMEOUT: u64 = 60 * 60; //[s]; a dataset inactivity timeout; was 60 * 60
 
 const DUMMY_DATASET_TIMEOUT: u64 = 24 * 60 * 60; //[s]; 24 hours, plenty of time for a local jvox download to complete (or fail)
 
@@ -72,8 +72,8 @@ pub struct WsMessage {
 pub struct SessionServer {
     sessions: HashMap<Uuid, Recipient<WsMessage>>,
     datasets: Arc<RwLock<HashMap<String, HashSet<Uuid>>>>,
-    timer: timer::Timer,
-    _guard: timer::Guard,
+    timer: Scheduler,
+    _guard: Guard,
 }
 
 impl Default for SessionServer {
@@ -84,8 +84,8 @@ impl Default for SessionServer {
         let datasets = Arc::new(RwLock::new(HashMap::new()));
         let datasets_copy = datasets.clone();
 
-        let timer = timer::Timer::new();
-        let guard = timer.schedule_repeating(chrono::Duration::try_seconds(ORPHAN_GARBAGE_COLLECTION_TIMEOUT).expect("a valid number of seconds"), move || {
+        let timer = Scheduler::new();
+        let guard = timer.schedule_repeating(Duration::from_secs(ORPHAN_GARBAGE_COLLECTION_TIMEOUT), move || {
             //println!("cleaning orphaned datasets");
 
             let orphans: Vec<_> = {
@@ -100,7 +100,7 @@ impl Default for SessionServer {
                     let timeout = if dataset.is_dummy {
                         Duration::new(DUMMY_DATASET_TIMEOUT, 0)
                     } else {
-                        Duration::new(GARBAGE_COLLECTION_TIMEOUT as u64, 0)
+                        Duration::new(GARBAGE_COLLECTION_TIMEOUT, 0)
                     };
 
                     match elapsed {
@@ -184,8 +184,8 @@ impl Default for SessionServer {
             let timeout = Duration::new(CACHE_DATASET_TIMEOUT as u64, 0);
 
             // print the current time
-            // let ts = chrono::Local::now();
-            // println!("\nCache Cleanup @ {}", ts.format("%Y-%m-%d %H:%M:%S"));
+            // let ts = jiff::ZonedDateTime::now();
+            // println!("\nCache Cleanup @ {}", ts.strftime("%Y-%m-%d %H:%M:%S"));
 
             for entry in cache.read_dir().expect("read_dir call failed") {
                 if let Ok(entry) = entry {
@@ -390,69 +390,62 @@ impl Handler<Disconnect> for SessionServer {
                 self.datasets.write().remove(&msg.dataset_id);
                 let datasets = self.datasets.clone();
 
-                match chrono::Duration::try_seconds(GARBAGE_COLLECTION_TIMEOUT) {
-                    Some(delay) => {
-                        self.timer.schedule_with_delay(delay, move || {
-                            // This closure is executed on the scheduler thread
-                            println!("executing garbage collection for {}", &msg.dataset_id);
+                self.timer.schedule_with_delay(Duration::from_secs(GARBAGE_COLLECTION_TIMEOUT), move || {
+                    // This closure is executed on the scheduler thread
+                    println!("executing garbage collection for {}", &msg.dataset_id);
 
-                            //check if there are no new active sessions
-                            match datasets.read().get(&msg.dataset_id) {
-                                Some(_) => {
-                                    println!("[garbage collection]: an active session has been found for {}, doing nothing", &msg.dataset_id);
-                                },
-                                None => {
-                                    println!("[garbage collection]: no active sessions found, {} will be expunged from memory", &msg.dataset_id);
+                    //check if there are no new active sessions
+                    match datasets.read().get(&msg.dataset_id) {
+                        Some(_) => {
+                            println!("[garbage collection]: an active session has been found for {}, doing nothing", &msg.dataset_id);
+                        },
+                        None => {
+                            println!("[garbage collection]: no active sessions found, {} will be expunged from memory", &msg.dataset_id);
 
-                                    let is_dummy = {
-                                        let tmp = DATASETS.read();
-                                        let fits = tmp.get(&msg.dataset_id);
+                            let is_dummy = {
+                                let tmp = DATASETS.read();
+                                let fits = tmp.get(&msg.dataset_id);
 
-                                        match fits {
-                                            Some(lock) => {
-                                                let fits = lock.read();
-                                                fits.is_dummy
-                                            },
-                                            None => {
-                                                println!("[garbage collection]: (warning) {} not found in a HashMap", &msg.dataset_id);
-                                                return;
-                                            }
-                                        }
-                                    };
-
-                                    //do not remove dummy datasets (loading progress etc)
-                                    //they will be cleaned in a separate garbage collection thread
-                                    if !is_dummy {
-                                        let entry = DATASETS.write().remove(&msg.dataset_id) ;
-                                        match entry {
-                                            Some(value) => {
-                                                std::thread::spawn(move || {
-                                                    #[cfg(target_os = "linux")]
-                                                    {
-                                                        match set_current_thread_priority(ThreadPriority::Min) {
-                                                            Ok(_) => println!("successfully lowered priority for the dataset drop thread"),
-                                                            Err(err) => println!("error changing the thread priority: {:?}", err),
-                                                        }
-                                                    };
-
-                                                    let fits = value.read();
-                                                    println!("non-blocking drop for {}", fits.dataset_id);
-                                                    fits.drop_to_cache();
-                                                });
-
-                                                println!("resuming the actix server thread");
-                                            },
-                                            None => println!("{} not found in the DATASETS", &msg.dataset_id),
-                                        };
+                                match fits {
+                                    Some(lock) => {
+                                        let fits = lock.read();
+                                        fits.is_dummy
+                                    },
+                                    None => {
+                                        println!("[garbage collection]: (warning) {} not found in a HashMap", &msg.dataset_id);
+                                        return;
                                     }
                                 }
                             };
-                        }).ignore();
-                    }
-                    None => {
-                        println!("error creating a chrono::Duration");
-                    }
-                }
+
+                            //do not remove dummy datasets (loading progress etc)
+                            //they will be cleaned in a separate garbage collection thread
+                            if !is_dummy {
+                                let entry = DATASETS.write().remove(&msg.dataset_id) ;
+                                match entry {
+                                    Some(value) => {
+                                        std::thread::spawn(move || {
+                                            #[cfg(target_os = "linux")]
+                                            {
+                                                match set_current_thread_priority(ThreadPriority::Min) {
+                                                    Ok(_) => println!("successfully lowered priority for the dataset drop thread"),
+                                                    Err(err) => println!("error changing the thread priority: {:?}", err),
+                                                }
+                                            };
+
+                                            let fits = value.read();
+                                            println!("non-blocking drop for {}", fits.dataset_id);
+                                            fits.drop_to_cache();
+                                        });
+
+                                        println!("resuming the actix server thread");
+                                    },
+                                    None => println!("{} not found in the DATASETS", &msg.dataset_id),
+                                };
+                            }
+                        }
+                    };
+                });
             }
         }
     }

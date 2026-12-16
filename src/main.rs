@@ -24,8 +24,6 @@ include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 use tikv_jemalloc_sys::*;
 
 #[cfg(feature = "mem")]
-use timer;
-
 #[cfg(feature = "mem")]
 use std::fs::OpenOptions;
 
@@ -44,7 +42,6 @@ extern crate lazy_static;
 #[macro_use]
 extern crate serde_json;
 
-use chrono::Local;
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::File;
@@ -103,6 +100,7 @@ use parking_lot::RwLock;
 mod fits;
 mod kalman;
 mod molecule;
+mod scheduler;
 mod server;
 
 use crate::kalman::KalmanFilter;
@@ -523,9 +521,9 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserSession {
 
                     match self.log {
                         Ok(ref mut file) => {
-                            let timestamp = Local::now();
+                            let timestamp = jiff::ZonedDateTime::now();
                             let log_entry =
-                                format!("{}\t{}\n", timestamp.format("%Y-%m-%d %H:%M:%S"), text);
+                                format!("{}\t{}\n", timestamp.strftime("%Y-%m-%d %H:%M:%S"), text);
                             let _ = file.write_all(log_entry.as_bytes());
                         }
                         Err(_) => {}
@@ -2849,7 +2847,7 @@ lazy_static! {
 static LOG_DIRECTORY: &'static str = "LOGS";
 
 static SERVER_STRING: &'static str = "FITSWebQL v4.5.13";
-static VERSION_STRING: &'static str = "R/SV2026-11-13.1";
+static VERSION_STRING: &'static str = "R/SV2026-12-16.0";
 static WASM_STRING: &'static str = "WASM2025-01-20.0";
 static FPZIP_STRING: &'static str = "WASM2025-01-20.0";
 
@@ -3109,16 +3107,12 @@ fn get_directory(path: std::path::PathBuf) -> HttpResponse {
                                 Err(_) => std::time::UNIX_EPOCH,
                             };
 
-                            let std_duration = ts.duration_since(std::time::UNIX_EPOCH).unwrap();
-                            let chrono_duration =
-                                ::chrono::Duration::from_std(std_duration).unwrap();
-                            let unix = chrono::DateTime::from_timestamp(0, 0).unwrap();
-                            let naive = unix + chrono_duration;
+                            let last_modified = format_last_modified(ts);
 
                             let dir_entry = json!({
                                 "type" : "dir",
                                 "name" : format!("{}", entry.file_name().into_string().unwrap()),
-                                "last_modified" : format!("{}", naive.format("%c"))
+                                "last_modified" : last_modified
                             });
 
                             println!("{}", dir_entry.to_string());
@@ -3142,18 +3136,13 @@ fn get_directory(path: std::path::PathBuf) -> HttpResponse {
                                     Err(_) => std::time::UNIX_EPOCH,
                                 };
 
-                                let std_duration =
-                                    ts.duration_since(std::time::UNIX_EPOCH).unwrap();
-                                let chrono_duration =
-                                    ::chrono::Duration::from_std(std_duration).unwrap();
-                                let unix = chrono::DateTime::from_timestamp(0, 0).unwrap();
-                                let naive = unix + chrono_duration;
+                                let last_modified = format_last_modified(ts);
 
                                 let file_entry = json!({
                                     "type" : "file",
                                     "name" : format!("{}", entry.file_name().into_string().unwrap()),
                                     "size" : metadata.len(),
-                                    "last_modified" : format!("{}", naive.format("%c"))
+                                    "last_modified" : last_modified
                                 });
 
                                 println!("{}", file_entry.to_string());
@@ -4185,10 +4174,10 @@ async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
 
         match ar.into_inner() {
             Ok(tarball) => {
-                let timestamp = Local::now();
+                let timestamp = jiff::ZonedDateTime::now();
                 let disposition_filename = format!(
                     "attachment; filename=fits_web_ql_{}.tar",
-                    timestamp.format("%Y-%m-%d_%H-%M-%S")
+                    timestamp.strftime("%Y-%m-%d_%H-%M-%S")
                 );
 
                 HttpResponse::Ok()
@@ -4985,10 +4974,41 @@ fn get_memory_usage() -> (usize, usize, usize) {
     (allocated, active, mapped)
 }
 
+/// formats a file modification time in UTC, in the same layout as chrono's "%c" (e.g. "Sun Jul  8 00:34:59 2001")
+fn format_last_modified(ts: SystemTime) -> String {
+    match jiff::Timestamp::try_from(ts) {
+        Ok(ts) => ts.strftime("%a %b %e %H:%M:%S %Y").to_string(),
+        Err(_) => jiff::Timestamp::UNIX_EPOCH
+            .strftime("%a %b %e %H:%M:%S %Y")
+            .to_string(),
+    }
+}
+
+#[cfg(test)]
+mod format_last_modified_tests {
+    use super::format_last_modified;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn matches_the_previous_chrono_layout() {
+        let at = |secs: u64| -> SystemTime { UNIX_EPOCH + Duration::from_secs(secs) };
+
+        assert_eq!(
+            format_last_modified(at(994551299)),
+            "Sun Jul  8 00:14:59 2001"
+        );
+        assert_eq!(
+            format_last_modified(at(1765843200)),
+            "Tue Dec 16 00:00:00 2025"
+        );
+        assert_eq!(format_last_modified(UNIX_EPOCH), "Thu Jan  1 00:00:00 1970");
+    }
+}
+
 #[actix_web::main]
 async fn main() {
     #[cfg(feature = "mem")]
-    let timer = timer::Timer::new();
+    let timer = scheduler::Scheduler::new();
 
     #[cfg(feature = "mem")]
     let _guard = {
@@ -5008,7 +5028,7 @@ async fn main() {
 
         let offset = SystemTime::now();
 
-        timer.schedule_repeating(chrono::Duration::seconds(1), move || {
+        timer.schedule_repeating(std::time::Duration::from_secs(1), move || {
             let (allocated, active, mapped) = get_memory_usage();
 
             let file = OpenOptions::new().append(true).open("memory_usage.csv");
