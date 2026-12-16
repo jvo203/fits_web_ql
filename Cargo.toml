@@ -36,7 +36,16 @@ tikv-jemallocator = "0.8.0"
 tikv-jemalloc-sys = { version = "0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72", optional = true }
 actix-http = "3.23.0"
 actix = "0.13.6"
-actix-web = "4.23.1"
+# default features minus "http2" (RUSTSEC-2026-0258 in h2 0.3; HTTP/2 is unused without TLS) and "cookies" (unused)
+actix-web = { version = "4.23.1", default-features = false, features = [
+    "macros",
+    "compress-brotli",
+    "compress-gzip",
+    "compress-zstd",
+    "unicode",
+    "compat",
+    "ws",
+] }
 actix-web-actors = "4.3.1+deprecated"
 actix-files = "0.7.8"
 serde_json = "*"
