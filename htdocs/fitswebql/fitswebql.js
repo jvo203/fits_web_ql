@@ -8371,9 +8371,12 @@ function setup_image_selection_index(index, topx, topy, img_width, img_height) {
 
     //set up the spectrum rendering loop
     function update_spectrum() {
+        if (windowLeft) {
+            svgNode.__spectrumLoopRunning = false;
+            return;
+        }
 
-        if (!windowLeft)
-            requestAnimationFrame(update_spectrum);
+        requestAnimationFrame(update_spectrum);
 
         //spectrum
         try {
@@ -8420,6 +8423,7 @@ function setup_image_selection_index(index, topx, topy, img_width, img_height) {
     }
 
     var svg = d3.select("#FrontSVG");
+    var svgNode = svg.node();
 
     var id;
 
@@ -8431,6 +8435,65 @@ function setup_image_selection_index(index, topx, topy, img_width, img_height) {
     // a fix for Safari
     d3.select(document.body)
         .on('wheel.body', e => { });
+
+    // in a non-composite multiple-dataset view a click (but not a drag) on an image opens that dataset on its own
+    // pointer events are used since d3.drag/d3.zoom and moveToFront() on "mouseenter" can swallow "click"
+    let pointerStart = null;
+    const pointerNamespace = ".open" + index;
+
+    function open_single_dataset() {
+        const paramName = isLocal ? "filename" : "datasetId";
+        const url = new URL(window.location.href);
+        const selectedValue = url.searchParams.get(paramName + index);
+
+        if (selectedValue === null) {
+            console.error("Could not find the selected image parameter:", paramName + index);
+            return;
+        }
+
+        // remove all the indexed <paramName><N> parameters
+        for (const key of Array.from(url.searchParams.keys())) {
+            if (key.startsWith(paramName) && /^\d+$/.test(key.slice(paramName.length)))
+                url.searchParams.delete(key);
+        }
+
+        url.searchParams.set(paramName, selectedValue);
+        window.location.assign(url.href);
+    }
+
+    if (va_count > 1) {
+        svg.on("pointerdown" + pointerNamespace, function () {
+            const event = d3.event;
+
+            if (event.target.id !== id || !event.isPrimary || event.button !== 0)
+                return;
+
+            pointerStart = {
+                id: event.pointerId,
+                x: event.clientX,
+                y: event.clientY
+            };
+        })
+            .on("pointerup" + pointerNamespace, function () {
+                const event = d3.event;
+
+                if (pointerStart === null || event.pointerId !== pointerStart.id)
+                    return;
+
+                const distance = Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y);
+                const releasedOnImage = event.target.classList.contains("image_rectangle");
+                pointerStart = null;
+
+                if (distance <= 5 && releasedOnImage)
+                    open_single_dataset();
+            })
+            .on("pointercancel" + pointerNamespace, function () {
+                const event = d3.event;
+
+                if (pointerStart !== null && event.pointerId === pointerStart.id)
+                    pointerStart = null;
+            });
+    }
 
     //svg image rectangle for zooming-in
     var rect = svg.append("rect")
@@ -8444,55 +8507,12 @@ function setup_image_selection_index(index, topx, topy, img_width, img_height) {
         .attr("opacity", 0.0)
         .call(drag)
         .call(zoom)
-        .on("click", function () {
-            if (isLocal) {
-                //parse window.location to get the value of filename<index>
-                let params = window.location.search.split("&");
-                console.log('URL PARAMS:', params);
-
-                let search = 'filename' + index;
-
-                for (let i = 0; i < params.length; i++) {
-                    if (params[i].indexOf(search) > -1) {
-                        console.log("found a parameter", params[i]);
-                        let values = params[i].split("=");
-
-                        if (values.length > 1) {
-                            let val = values[values.length - 1];
-                            console.log('VALUE:', val);
-
-                            window.location = window.location + '&filename=' + val;
-
-                            //window.location = window.location + '&filename=' + encodeURIComponent(datasetId[index-1]) ;
-                        }
-                    }
-                }
-            }
-            else {
-                //parse window.location to get the value of datasetId<index>
-                let params = window.location.search.split("&");
-                console.log('URL PARAMS:', params);
-
-                let search = 'datasetId' + index;
-
-                for (let i = 0; i < params.length; i++) {
-                    if (params[i].indexOf(search) > -1) {
-                        console.log("found a parameter", params[i]);
-                        let values = params[i].split("=");
-
-                        if (values.length > 1) {
-                            let val = values[values.length - 1];
-                            console.log('VALUE:', val);
-
-                            window.location = window.location + '&datasetId=' + val;
-
-                            //window.location = window.location + '&datasetId=' + encodeURIComponent(datasetId[index-1]) ;
-                        }
-                    }
-                }
-            }
-        })
         .on("mouseenter", function () {
+            // moveToFront() re-inserts the element, which may fire a spurious "mouseenter"
+            if (svgNode.__activeImageRectangle === index && !windowLeft)
+                return;
+
+            svgNode.__activeImageRectangle = index;
             hide_navigation_bar();
             console.log("switching active view to", d3.select(this).attr("id"));
 
@@ -8505,7 +8525,11 @@ function setup_image_selection_index(index, topx, topy, img_width, img_height) {
             for (let i = 0; i < va_count; i++)
                 spectrum_stack[i] = [];
 
-            requestAnimationFrame(update_spectrum);
+            // only ever run one spectrum rendering loop
+            if (!svgNode.__spectrumLoopRunning) {
+                svgNode.__spectrumLoopRunning = true;
+                requestAnimationFrame(update_spectrum);
+            }
 
             var imageElements = document.getElementsByClassName("image_rectangle");
 
