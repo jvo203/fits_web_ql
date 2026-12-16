@@ -604,10 +604,7 @@ impl FITS {
                     // cache (f16 is repr(transparent) over u16, any bit pattern is valid)
                     let dst: &mut [u8] = if is_cache {
                         unsafe {
-                            slice::from_raw_parts_mut(
-                                data_f16.as_mut_ptr() as *mut u8,
-                                frame_size,
-                            )
+                            slice::from_raw_parts_mut(data_f16.as_mut_ptr() as *mut u8, frame_size)
                         }
                     } else {
                         &mut data_u8[..]
@@ -976,8 +973,7 @@ impl FITS {
                                                     match lz4_flex::block::decompress(
                                                         &zfp_frame.mask,
                                                         self.width * self.height,
-                                                    )
-                                                    {
+                                                    ) {
                                                         Ok(mask) => {
                                                             //parallel data processing
                                                             let frame_min = zfp_frame.frame_min;
@@ -13102,7 +13098,11 @@ mod lz4_tests {
                 let dx = (x as f64 - 19.5) / 20.0;
                 let dy = (y as f64 - 11.5) / 12.0;
                 let speckle = (x * 7 + y * 13) % 53 == 0;
-                m[y * w + x] = if (dx * dx + dy * dy <= 1.0) ^ speckle { 255 } else { 0 };
+                m[y * w + x] = if (dx * dx + dy * dy <= 1.0) ^ speckle {
+                    255
+                } else {
+                    0
+                };
             }
         }
 
@@ -13131,9 +13131,17 @@ mod lz4_tests {
 
     #[test]
     fn round_trips_masks() {
-        for mask in [mask(), vec![0u8; 4096 * 4096], vec![255u8; 1], vec![255u8; 13]] {
+        for mask in [
+            mask(),
+            vec![0u8; 4096 * 4096],
+            vec![255u8; 1],
+            vec![255u8; 13],
+        ] {
             let compressed = lz4_flex::block::compress(&mask);
-            assert_eq!(lz4_flex::block::decompress(&compressed, mask.len()).unwrap(), mask);
+            assert_eq!(
+                lz4_flex::block::decompress(&compressed, mask.len()).unwrap(),
+                mask
+            );
         }
     }
 }

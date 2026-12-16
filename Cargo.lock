@@ -919,11 +919,10 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "fits_web_ql"
-version = "4.5.13"
+version = "4.5.14"
 dependencies = [
  "actix",
  "actix-files",
- "actix-http",
  "actix-web",
  "actix-web-actors",
  "atomic",

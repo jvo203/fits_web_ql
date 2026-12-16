@@ -5,9 +5,9 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool, AtomicU64};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
