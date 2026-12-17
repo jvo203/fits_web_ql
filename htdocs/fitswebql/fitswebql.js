@@ -1,5 +1,5 @@
 function get_js_version() {
-    return "JS2026-12-16.1";
+    return "JS2026-12-17.0";
 }
 
 const wasm_supported = (() => {
@@ -17,6 +17,12 @@ const wasm_supported = (() => {
 })();
 
 console.log(wasm_supported ? "WebAssembly is supported" : "WebAssembly is not supported");
+
+// the video decoder (Emscripten WASM) loads asynchronously; the page's Module.onRuntimeInitialized
+// handler sets window.wasm_decoder_ready = true once `api` and the WASM heap are usable
+function video_decoder_ready() {
+    return window.wasm_decoder_ready === true;
+}
 
 Array.prototype.rotate = function (n) {
     return this.slice(n, this.length).concat(this.slice(0, n));
@@ -1715,6 +1721,11 @@ function open_websocket_connection(_datasetId, index) {
                             }
                         }
 
+                        if (identifier == 'HEVC' && !video_decoder_ready()) {
+                            console.log("the WASM HEVC decoder is not ready yet, skipping a viewport update");
+                            return;
+                        }
+
                         if (identifier == 'HEVC') {
                             if (!composite_view) {
                                 let viewportCanvas = document.createElement('canvas');
@@ -1995,6 +2006,11 @@ function open_websocket_connection(_datasetId, index) {
 
                         console.log("[ws] computed = " + computed.toFixed(1) + " [ms], latency = " + latency.toFixed(1) + "[ms], n/w transfer time = " + (1000 * transfer).toFixed(1) + " [ms],  n/w bandwidth = " + Math.round(bandwidth) + " [kbps], frame length: " + length + " frame length:" + frame.length);
 
+                        if (!video_decoder_ready()) {
+                            console.log("[ws] the WASM video decoder is not ready yet, skipping a video frame");
+                            return;
+                        }
+
                         //call the wasm decoder
                         {
                             let start = performance.now();
@@ -2201,7 +2217,10 @@ function open_websocket_connection(_datasetId, index) {
                             uncompressedSize = LZ4.decodeBlock(new Buffer(alpha), uncompressed);
                             alpha = uncompressed.slice(0, uncompressedSize);
 
-                            if (videoFrame[index - 1] == null) {
+                            if (videoFrame[index - 1] == null && !video_decoder_ready()) {
+                                console.log("the WASM video decoder is not ready yet, cannot allocate the video frame buffers");
+                            }
+                            else if (videoFrame[index - 1] == null) {
                                 let imageFrame = imageContainer[va_count - 1].imageFrame;
 
                                 var image_bounding_dims = true_image_dimensions(alpha, width, height);
@@ -7135,10 +7154,13 @@ function x_axis_mouseenter(offset) {
         }
     }
 
+    if (wasm_supported && !video_decoder_ready())
+        console.log("the WASM video decoder has not finished loading, video streaming is unavailable for now");
+
     //if (videoFrame == null)
-    if (wasm_supported) {
+    if (wasm_supported && video_decoder_ready()) {
         try {
-            //init the HEVC encoder		
+            //init the HEVC encoder
             api.hevc_init(va_count);
         } catch (e) { };
 
@@ -7264,21 +7286,23 @@ function x_axis_mouseleave() {
 
         if (composite_view) {
             Module._free(videoFrame[0].ptr);
-            Module._free(videoFrame[0].alpha_ptr);
+            Module._free(videoFrame[0].alpha);
             videoFrame[0].img = null;
             videoFrame[0].ptr = null;
-            videoFrame[0].alpha_ptr = null;
+            videoFrame[0].alpha = null;
             videoFrame[0] = null;
 
             wsConn[0].send('[end_video]');
             video_stack[0] = [];
         } else for (let index = 0; index < va_count; index++) {
-            Module._free(videoFrame[index].ptr);
-            Module._free(videoFrame[index].alpha_ptr);
-            videoFrame[index].img = null;
-            videoFrame[index].ptr = null;
-            videoFrame[index].alpha_ptr = null;
-            videoFrame[index] = null;
+            if (videoFrame[index] != null) {
+                Module._free(videoFrame[index].ptr);
+                Module._free(videoFrame[index].alpha);
+                videoFrame[index].img = null;
+                videoFrame[index].ptr = null;
+                videoFrame[index].alpha = null;
+                videoFrame[index] = null;
+            }
 
             wsConn[index].send('[end_video]');
             video_stack[index] = [];

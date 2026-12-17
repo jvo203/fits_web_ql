@@ -2904,7 +2904,7 @@ lazy_static! {
 static LOG_DIRECTORY: &'static str = "LOGS";
 
 static SERVER_STRING: &'static str = "FITSWebQL v4.5.14";
-static VERSION_STRING: &'static str = "R/SV2026-12-17.0";
+static VERSION_STRING: &'static str = "R/SV2026-12-17.1";
 static WASM_STRING: &'static str = "WASM2025-01-20.0";
 static FPZIP_STRING: &'static str = "WASM2025-01-20.0";
 
@@ -4792,6 +4792,7 @@ fn http_fits_response(
             };
             console.log('VP9 libvpx decoder version:', api.vpx_version());
             api.vpx_init();
+            window.wasm_decoder_ready = true;
         };
         </script>\n");
     }
@@ -4816,8 +4817,10 @@ fn http_fits_response(
             api = {                
                 hevc_init: Module.cwrap('hevc_init', '', ['number']), 
                 hevc_destroy: Module.cwrap('hevc_destroy', '', ['number']),                
-                hevc_decode_nal_unit: Module.cwrap('hevc_decode_nal_unit', 'number', ['number', 'number', 'number', 'number', 'number', 'number', 'number', 'number', 'string']),               
-            };                   
+                hevc_decode_nal_unit: Module.cwrap('hevc_decode_nal_unit', 'number', ['number', 'number', 'number', 'number', 'number', 'number', 'number', 'number', 'string']),
+            };
+            window.wasm_decoder_ready = true;
+            console.log('WASM HEVC decoder ready');
         };
         </script>\n");
     }
