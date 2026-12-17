@@ -226,24 +226,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "actix-web-actors"
-version = "4.3.1+deprecated"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f98c5300b38fd004fe7d2a964f9a90813fdbe8a81fed500587e78b1b71c6f980"
-dependencies = [
- "actix",
- "actix-codec",
- "actix-http",
- "actix-web",
- "bytes",
- "bytestring",
- "futures-core",
- "pin-project-lite",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "actix-web-codegen"
 version = "4.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -253,6 +235,22 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "actix-ws"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a3f616b2d7a52399b2156ab97024d5543e80ac70621f010e256c0de5277a600"
+dependencies = [
+ "actix-codec",
+ "actix-http",
+ "actix-web",
+ "bytestring",
+ "futures-core",
+ "futures-sink",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -924,7 +922,7 @@ dependencies = [
  "actix",
  "actix-files",
  "actix-web",
- "actix-web-actors",
+ "actix-ws",
  "atomic",
  "bindgen 0.73.2",
  "byteorder",
@@ -967,6 +965,7 @@ dependencies = [
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "time",
+ "tokio",
  "uuid",
  "wincode",
  "wincode-derive",
@@ -2893,6 +2892,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

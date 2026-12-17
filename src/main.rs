@@ -58,14 +58,13 @@ use fpzip_sys::*;
 use lttb::{DataPoint, lttb};
 
 use actix::prelude::*;
-use actix::{Actor, Addr, Running, StreamHandler};
+use actix::Addr;
 use actix_files as fs;
 use actix_web::http::{StatusCode, header::HeaderValue};
 use actix_web::middleware::{Compress, Logger};
 use actix_web::web::{Bytes, Data};
 use actix_web::{App, Error, HttpRequest, HttpResponse, HttpResponseBuilder, HttpServer, web};
 use actix_web::{FromRequest, Responder};
-use actix_web_actors::ws;
 
 #[cfg(feature = "jvo")]
 use flexi_logger::FileSpec;
@@ -412,53 +411,117 @@ impl Drop for UserSession {
     }
 }
 
-impl Actor for UserSession {
-    type Context = ws::WebsocketContext<Self>;
+/// Outgoing WebSocket frames queued by the message handlers and sent after each
+/// handler returns (the same buffering that actix-web-actors' WebsocketContext did).
+enum OutFrame {
+    Text(String),
+    Binary(Bytes),
+    Pong(Bytes),
+}
 
-    fn started(&mut self, ctx: &mut Self::Context) {
-        println!("websocket connection started for {}", self.dataset_id[0]);
-        ctx.set_mailbox_capacity(1024);
+#[derive(Default)]
+struct WsOut {
+    frames: Vec<OutFrame>,
+    stop: bool,
+}
 
-        let addr = ctx.address();
-
-        self.addr.do_send(server::Connect {
-            addr: addr.recipient(),
-            dataset_id: self.dataset_id[0].clone(),
-            id: self.session_id,
-        });
-
-        ctx.run_interval(std::time::Duration::new(10, 0), |act, ctx| {
-            if std::time::Instant::now().duration_since(act.timestamp)
-                > std::time::Duration::new(WEBSOCKET_TIMEOUT, 0)
-            {
-                println!("websocket inactivity timeout for {}", act.dataset_id[0]);
-
-                ctx.text("[close]");
-                ctx.stop();
-            }
-        });
+impl WsOut {
+    fn text(&mut self, text: impl Into<String>) {
+        self.frames.push(OutFrame::Text(text.into()));
     }
 
-    fn stopping(&mut self, _: &mut Self::Context) -> Running {
-        println!(
-            "stopping a websocket connection for {}/{}",
-            self.dataset_id[0], self.session_id
-        );
+    fn binary(&mut self, bin: impl Into<Bytes>) {
+        self.frames.push(OutFrame::Binary(bin.into()));
+    }
 
-        self.addr.do_send(server::Disconnect {
-            dataset_id: self.dataset_id[0].clone(),
-            id: self.session_id.clone(),
-        });
+    fn pong(&mut self, msg: &[u8]) {
+        self.frames.push(OutFrame::Pong(Bytes::copy_from_slice(msg)));
+    }
 
-        Running::Stop
+    fn stop(&mut self) {
+        self.stop = true;
+    }
+
+    /// send the queued frames in order
+    async fn flush(&mut self, session: &mut actix_ws::Session) -> Result<(), actix_ws::Closed> {
+        for frame in self.frames.drain(..) {
+            match frame {
+                OutFrame::Text(text) => session.text(text).await?,
+                OutFrame::Binary(bin) => session.binary(bin).await?,
+                OutFrame::Pong(msg) => session.pong(&msg).await?,
+            }
+        }
+
+        Ok(())
     }
 }
 
-/// forward progress messages from FITS loading to the websocket
-impl Handler<server::WsMessage> for UserSession {
-    type Result = ();
+/// drives one WebSocket connection until the client goes away, an error occurs or the session times out;
+/// runs on the current actix worker thread (UserSession is not Send)
+async fn run_session(
+    mut user_session: UserSession,
+    mut session: actix_ws::Session,
+    msg_stream: actix_ws::MessageStream,
+) {
+    println!(
+        "websocket connection started for {}",
+        user_session.dataset_id[0]
+    );
 
-    fn handle(&mut self, msg: server::WsMessage, ctx: &mut Self::Context) {
+    let mut msg_stream = msg_stream.aggregate_continuations();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<server::WsMessage>(1024);
+
+    user_session.addr.do_send(server::Connect {
+        tx,
+        dataset_id: user_session.dataset_id[0].clone(),
+        id: user_session.session_id,
+    });
+
+    let mut inactivity_check = tokio::time::interval(std::time::Duration::new(10, 0));
+    inactivity_check.tick().await; // the first tick completes immediately
+
+    let mut out = WsOut::default();
+
+    loop {
+        tokio::select! {
+            msg = msg_stream.next() => match msg {
+                Some(Ok(msg)) => user_session.handle_ws(msg, &mut out),
+                _ => break, // protocol error or the client went away
+            },
+            Some(msg) = rx.recv() => user_session.handle_progress(msg, &mut out),
+            _ = inactivity_check.tick() => {
+                if std::time::Instant::now().duration_since(user_session.timestamp)
+                    > std::time::Duration::new(WEBSOCKET_TIMEOUT, 0)
+                {
+                    println!("websocket inactivity timeout for {}", user_session.dataset_id[0]);
+
+                    out.text("[close]");
+                    out.stop();
+                }
+            }
+        }
+
+        if out.flush(&mut session).await.is_err() || out.stop {
+            break;
+        }
+    }
+
+    println!(
+        "stopping a websocket connection for {}/{}",
+        user_session.dataset_id[0], user_session.session_id
+    );
+
+    user_session.addr.do_send(server::Disconnect {
+        dataset_id: user_session.dataset_id[0].clone(),
+        id: user_session.session_id,
+    });
+
+    let _ = session.close(None).await;
+}
+
+/// forward progress messages from FITS loading to the websocket
+impl UserSession {
+    fn handle_progress(&mut self, msg: server::WsMessage, ctx: &mut WsOut) {
         let sending = {
             if msg.running < msg.total {
                 if std::time::Instant::now().duration_since(self.progress_timestamp)
@@ -487,24 +550,14 @@ impl Handler<server::WsMessage> for UserSession {
             self.progress_timestamp = std::time::Instant::now();
         }
     }
-}
 
-// Handler for ws::Message messages
-impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserSession {
-    fn handle(&mut self, msg: Result<ws::Message, ws::ProtocolError>, ctx: &mut Self::Context) {
-        let msg = match msg {
-            Err(_) => {
-                ctx.stop();
-                return;
-            }
-            Ok(msg) => msg,
-        };
-
+    // Handler for incoming WebSocket messages
+    fn handle_ws(&mut self, msg: actix_ws::AggregatedMessage, ctx: &mut WsOut) {
         //println!("WEBSOCKET MESSAGE: {:?}", msg);
 
         match msg {
-            ws::Message::Ping(msg) => ctx.pong(&msg),
-            ws::Message::Text(text) => {
+            actix_ws::AggregatedMessage::Ping(msg) => ctx.pong(&msg),
+            actix_ws::AggregatedMessage::Text(text) => {
                 if (&text).contains("[debug]") {
                     println!("{}", text);
                 }
@@ -882,14 +935,10 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserSession {
                         //start a video creation event loop
                         self.streaming = true;
 
-                        ctx.run_later(std::time::Duration::new(0, 0), |act, _ctx| {
-                            println!(
-                                "video frame creation @ frame:{} ref_freq:{} seq_id:{} timestamp:{:?}; fps:{} streaming:{}",
-                                act.video_frame, act.video_ref_freq, act.video_seq_id, act.video_timestamp, act.video_fps, act.streaming
-                            );
-
-                            //if act.streaming schedule the next execution
-                        });
+                        println!(
+                            "video frame creation @ frame:{} ref_freq:{} seq_id:{} timestamp:{:?}; fps:{} streaming:{}",
+                            self.video_frame, self.video_ref_freq, self.video_seq_id, self.video_timestamp, self.video_fps, self.streaming
+                        );
                     };
                 }
 
@@ -2831,7 +2880,9 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for UserSession {
                     }
                 }
             }
-            ws::Message::Binary(_) => println!("ignoring an incoming binary websocket message"),
+            actix_ws::AggregatedMessage::Binary(_) => {
+                println!("ignoring an incoming binary websocket message")
+            }
             _ => ctx.stop(),
         }
     }
@@ -3230,7 +3281,15 @@ async fn websocket_entry(
         id, user_agent
     );
 
-    ws::start(UserSession::new(state.addr.clone(), &id), &req, stream)
+    let (response, session, msg_stream) = actix_ws::handle(&req, stream)?;
+
+    actix_web::rt::spawn(run_session(
+        UserSession::new(state.addr.clone(), &id),
+        session,
+        msg_stream,
+    ));
+
+    Ok(response)
 }
 
 async fn fitswebql_entry(

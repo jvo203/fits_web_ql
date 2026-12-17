@@ -35,7 +35,7 @@ const CACHE_DATASET_TIMEOUT: u64 = 30 * 24 * 60 * 60; //[s]; 30 days
 #[derive(Message)]
 #[rtype(String)]
 pub struct Connect {
-    pub addr: Recipient<WsMessage>,
+    pub tx: tokio::sync::mpsc::Sender<WsMessage>,
     pub dataset_id: String,
     pub id: Uuid,
 }
@@ -70,7 +70,7 @@ pub struct WsMessage {
 
 /// `SessionServer` manages sending messages from the FITSWebQL host server to WebSocket clients
 pub struct SessionServer {
-    sessions: HashMap<Uuid, Recipient<WsMessage>>,
+    sessions: HashMap<Uuid, tokio::sync::mpsc::Sender<WsMessage>>,
     datasets: Arc<RwLock<HashMap<String, HashSet<Uuid>>>>,
     timer: Scheduler,
     _guard: Guard,
@@ -339,7 +339,7 @@ impl Handler<Connect> for SessionServer {
     fn handle(&mut self, msg: Connect, _: &mut Context<Self>) -> Self::Result {
         // register a new session
         let id = msg.id;
-        self.sessions.insert(id, msg.addr);
+        self.sessions.insert(id, msg.tx);
 
         println!(
             "[SessionServer]: registering a new session {}/{}",
@@ -475,8 +475,8 @@ impl Handler<WsMessage> for SessionServer {
                 //progress interval checking has been moved to the websocket actor
                 //simply pass through all progress notifications
                 for id in dataset {
-                    if let Some(addr) = self.sessions.get(id) {
-                        let _ = addr.do_send(WsMessage {
+                    if let Some(tx) = self.sessions.get(id) {
+                        let _ = tx.try_send(WsMessage {
                             notification: msg.notification.clone(),
                             total: msg.total,
                             running: msg.running,
