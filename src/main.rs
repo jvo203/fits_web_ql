@@ -57,8 +57,8 @@ use wincode_derive::SchemaWrite;
 use fpzip_sys::*;
 use lttb::{DataPoint, lttb};
 
-use actix::prelude::*;
 use actix::Addr;
+use actix::prelude::*;
 use actix_files as fs;
 use actix_web::http::{StatusCode, header::HeaderValue};
 use actix_web::middleware::{Compress, Logger};
@@ -435,7 +435,8 @@ impl WsOut {
     }
 
     fn pong(&mut self, msg: &[u8]) {
-        self.frames.push(OutFrame::Pong(Bytes::copy_from_slice(msg)));
+        self.frames
+            .push(OutFrame::Pong(Bytes::copy_from_slice(msg)));
     }
 
     fn stop(&mut self) {
@@ -937,7 +938,12 @@ impl UserSession {
 
                         println!(
                             "video frame creation @ frame:{} ref_freq:{} seq_id:{} timestamp:{:?}; fps:{} streaming:{}",
-                            self.video_frame, self.video_ref_freq, self.video_seq_id, self.video_timestamp, self.video_fps, self.streaming
+                            self.video_frame,
+                            self.video_ref_freq,
+                            self.video_seq_id,
+                            self.video_timestamp,
+                            self.video_fps,
+                            self.streaming
                         );
                     };
                 }
@@ -2898,7 +2904,7 @@ lazy_static! {
 static LOG_DIRECTORY: &'static str = "LOGS";
 
 static SERVER_STRING: &'static str = "FITSWebQL v4.5.14";
-static VERSION_STRING: &'static str = "R/SV2026-12-16.2";
+static VERSION_STRING: &'static str = "R/SV2026-12-17.0";
 static WASM_STRING: &'static str = "WASM2025-01-20.0";
 static FPZIP_STRING: &'static str = "WASM2025-01-20.0";
 
@@ -4873,8 +4879,8 @@ fn http_fits_response(
     // Three.js import script (used by the 3D viewer)
     html.push_str(concat!(
         "<script type=\"module\">\n",
-        "  import * as THREE from 'https://esm.sh/three@0.186.1';\n",
-        "  import { OrbitControls } from 'https://esm.sh/three@0.186.1/examples/jsm/controls/OrbitControls.js';\n",
+        "  import * as THREE from 'https://esm.sh/three@0.187.0';\n",
+        "  import { OrbitControls } from 'https://esm.sh/three@0.187.0/examples/jsm/controls/OrbitControls.js';\n",
         "  window.THREE = THREE;\n",
         "  window.OrbitControls = OrbitControls;\n",
         "</script>\n",
