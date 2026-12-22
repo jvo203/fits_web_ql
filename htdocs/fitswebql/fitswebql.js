@@ -1,5 +1,5 @@
 function get_js_version() {
-    return "JS2026-12-22.3";
+    return "JS2026-12-22.4";
 }
 
 // local files have a unique "~<hash>" suffix in their dataset id
@@ -4547,37 +4547,11 @@ function submit_corrections() {
 
             toggle_rest_frequency();
         }
-
-        if (has_velocity_info && has_frequency_info) {
-            fitsContainer[va_count - 1].RESTFRQ = USER_SELFRQ;
-
-            display_dataset_info();
-
-            toggle_rest_frequency();
-        }
     }
     else
         USER_SELFRQ = RESTFRQ;
 
     set_user_restfrq();
-
-    //re-attach lost event handlers
-    {
-        var elem = document.getElementById('frequencyInput');
-        elem.onblur = submit_corrections;
-        elem.onmouseleave = submit_corrections;
-        elem.onkeypress = function (e) {
-            var event = e || window.event;
-            var charCode = event.which || event.keyCode;
-
-            if (charCode == '13') {
-                console.log('REF FRQ ENTER');
-                // Enter pressed
-                submit_corrections();
-                return false;
-            }
-        }
-    }
 };
 
 function validate_contour_lines() {
@@ -4595,13 +4569,54 @@ function validate_contour_lines() {
 }
 
 function set_user_restfrq() {
+    //the x-axis shows velocities: there is no frequency to select
+    if (!has_frequency_info)
+        return;
+
+    //the user-supplied value overrides the FITS header: on a velocity axis all the frequencies are proportional to it,
+    //rescale the band so that it still points to the same channels (the server receives the same RESTFRQ as ref_freq)
+    let rescaled = false;
+
+    if (has_velocity_info && RESTFRQ > 0.0 && USER_SELFRQ > 0.0 && USER_SELFRQ != RESTFRQ) {
+        const scale = USER_SELFRQ / RESTFRQ;
+
+        data_band_lo *= scale;
+        data_band_hi *= scale;
+        fitsContainer[va_count - 1].RESTFRQ = USER_SELFRQ;
+
+        rescaled = true;
+    }
+
     RESTFRQ = USER_SELFRQ;
 
     var bandStr = bandStr = '<span style="float:left; font-weight:bold">REF FRQ</span><br><input type="number" id="frequencyInput" min="0" step="0.1" style="width: 6em; color: black; background-color: lightgray; font-size: 1.0em" value="' + (RESTFRQ / 1.0e9).toPrecision(7) + '"> GHz';
 
     d3.select("#band").html(bandStr);
 
-    setup_axes();
+    //re-attach lost event handlers (there is no input box in the multiple-view mode)
+    var elem = document.getElementById('frequencyInput');
+
+    if (elem != null) {
+        elem.onblur = submit_corrections;
+        elem.onmouseleave = submit_corrections;
+        elem.onkeypress = function (e) {
+            var event = e || window.event;
+            var charCode = event.which || event.keyCode;
+
+            if (charCode == '13') {
+                console.log('REF FRQ ENTER');
+                // Enter pressed
+                submit_corrections();
+                return false;
+            }
+        }
+    }
+
+    //refresh the spectral lines within the new band (this also refreshes the axes)
+    if (rescaled)
+        toggle_rest_frequency();
+    else
+        setup_axes();
 };
 
 function invalid_range() {
