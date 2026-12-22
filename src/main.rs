@@ -42,6 +42,7 @@ extern crate lazy_static;
 #[macro_use]
 extern crate serde_json;
 
+#[cfg(not(feature = "jvo"))]
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::File;
@@ -61,7 +62,7 @@ use actix::Addr;
 use actix::prelude::*;
 use actix_files as fs;
 use actix_web::http::{StatusCode, header::HeaderValue};
-use actix_web::middleware::{Compress, Logger};
+use actix_web::middleware::{Compress, Logger, from_fn};
 use actix_web::web::{Bytes, Data};
 use actix_web::{App, Error, HttpRequest, HttpResponse, HttpResponseBuilder, HttpServer, web};
 use actix_web::{FromRequest, Responder};
@@ -76,7 +77,7 @@ use uuid::Uuid;
 use futures::Stream;
 use futures::prelude::*;
 use futures::task::Poll;
-use std::sync::mpsc;
+use tokio::sync::mpsc;
 
 use rayon::prelude::*;
 use std::cmp::Ordering::Equal;
@@ -96,9 +97,11 @@ use std::collections::{HashMap, HashSet};
 
 use parking_lot::RwLock;
 
+mod download;
 mod fits;
 mod kalman;
 mod molecule;
+mod request_guard;
 mod scheduler;
 mod server;
 
@@ -184,6 +187,7 @@ pub struct WsViewport {
 
 struct WsSessionState {
     addr: Addr<server::SessionServer>,
+    #[cfg_attr(feature = "jvo", allow(dead_code))] // no directory browser
     home_dir: Option<std::path::PathBuf>,
 }
 
@@ -292,6 +296,7 @@ struct UserSession {
     param: *mut x265_param,   //HEVC param
     enc: *mut x265_encoder,   //HEVC context
     pic: *mut x265_picture,   //HEVC picture
+    composite_video: bool,    //HEVC context opened for composite (I444) frames
     //config: EncoderConfig,
     width: u32,
     height: u32,
@@ -369,6 +374,7 @@ impl UserSession {
             param: ptr::null_mut(),
             enc: ptr::null_mut(),
             pic: ptr::null_mut(),
+            composite_video: false,
             //config: EncoderConfig::default(),
             width: 0,
             height: 0,
@@ -387,27 +393,35 @@ impl UserSession {
 
         session
     }
+
+    /// release the video encoders; safe to call repeatedly
+    fn close_video_encoders(&mut self) {
+        unsafe { vpx_codec_destroy(&mut self.ctx) };
+
+        unsafe {
+            if !self.param.is_null() {
+                x265_param_free(self.param);
+                self.param = ptr::null_mut();
+            }
+
+            if !self.enc.is_null() {
+                x265_encoder_close(self.enc);
+                self.enc = ptr::null_mut();
+            }
+
+            if !self.pic.is_null() {
+                x265_picture_free(self.pic);
+                self.pic = ptr::null_mut();
+            }
+        }
+    }
 }
 
 impl Drop for UserSession {
     fn drop(&mut self) {
         println!("dropping a websocket session for {}", self.dataset_id[0]);
 
-        unsafe { vpx_codec_destroy(&mut self.ctx) };
-
-        unsafe {
-            if !self.param.is_null() {
-                x265_param_free(self.param);
-            }
-
-            if !self.enc.is_null() {
-                x265_encoder_close(self.enc);
-            }
-
-            if !self.pic.is_null() {
-                x265_picture_free(self.pic);
-            }
-        }
+        self.close_video_encoders();
     }
 }
 
@@ -692,6 +706,15 @@ impl UserSession {
                         *fits.timestamp.write() = SystemTime::now();
                     }
 
+                    // whilst loading only the dimensions are known: the mask is still empty
+                    if !fits.has_data {
+                        println!("[init_video] {} has no data yet", self.dataset_id[0]);
+                        return;
+                    }
+
+                    // never reuse encoders opened for another view or frame size
+                    self.close_video_encoders();
+                    self.composite_video = self.dataset_id.len() > 1 && is_composite;
                     self.last_video_frame = -1;
 
                     //alloc HEVC params
@@ -955,25 +978,7 @@ impl UserSession {
                     println!("{}", text);
 
                     self.streaming = false;
-
-                    unsafe { vpx_codec_destroy(&mut self.ctx) };
-
-                    unsafe {
-                        if !self.param.is_null() {
-                            x265_param_free(self.param);
-                            self.param = ptr::null_mut();
-                        }
-
-                        if !self.enc.is_null() {
-                            x265_encoder_close(self.enc);
-                            self.enc = ptr::null_mut();
-                        }
-
-                        if !self.pic.is_null() {
-                            x265_picture_free(self.pic);
-                            self.pic = ptr::null_mut();
-                        }
-                    }
+                    self.close_video_encoders();
                 }
 
                 if (&text).contains("\"csv\"") {
@@ -1359,9 +1364,10 @@ impl UserSession {
                         ) {
                             Some(spectrum) => {
                                 // downsample the spectrum when necessary
-                                let dst_len = (dx / 2) as usize;
+                                let dst_len = (dx.max(0) / 2) as usize;
 
-                                let spectrum = if spectrum.len() > dst_len {
+                                // lttb needs at least 3 points (its bucket count underflows below 2)
+                                let spectrum = if dst_len >= 3 && spectrum.len() > dst_len {
                                     let mut raw = vec![];
 
                                     for (i, val) in spectrum.iter().enumerate() {
@@ -2007,12 +2013,10 @@ impl UserSession {
                                 };
 
                                 //I420
-                                let stride_u = raw.stride[1];
-                                let stride_v = raw.stride[2];
-                                let count = stride_u * stride_v;
+                                let count = fits::chroma_plane_size(&raw);
 
-                                let u: &[u8] = &vec![128; count as usize];
-                                let v: &[u8] = &vec![128; count as usize];
+                                let u: &[u8] = &vec![128; count];
+                                let v: &[u8] = &vec![128; count];
 
                                 raw.planes[0] = unsafe { mem::transmute(y.as_ptr()) };
                                 raw.planes[1] = unsafe { mem::transmute(u.as_ptr()) };
@@ -2279,7 +2283,14 @@ impl UserSession {
 
                     let frame = predicted_frame;
 
-                    if self.dataset_id.len() == 1 || !is_composite {
+                    // a composite (I444) encoder reads 3 planes, a tile request provides only one
+                    let composite_video = self.dataset_id.len() > 1 && is_composite;
+                    if !self.pic.is_null() && composite_video != self.composite_video {
+                        println!("[video] the view does not match [init_video], ignoring");
+                        return;
+                    }
+
+                    if !composite_video {
                         let datasets = DATASETS.read();
 
                         let fits = match datasets.get(&self.dataset_id[0]) {
@@ -2907,7 +2918,7 @@ lazy_static! {
 static LOG_DIRECTORY: &'static str = "LOGS";
 
 static SERVER_STRING: &'static str = "FITSWebQL v4.5.15";
-static VERSION_STRING: &'static str = "R/SV2026-12-22.0";
+static VERSION_STRING: &'static str = "R/SV2026-12-22.5";
 static WASM_STRING: &'static str = "WASM2025-01-20.0";
 static FPZIP_STRING: &'static str = "WASM2025-01-20.0";
 
@@ -2984,8 +2995,7 @@ fn fpzip_compress(src: &Vec<f32>, high_quality: bool) -> Option<Vec<u8>> {
 fn stream_molecules(freq_start: f64, freq_end: f64) -> Option<mpsc::Receiver<Molecule>> {
     //splatalogue sqlite db integration
 
-    let (stream_tx, stream_rx): (mpsc::Sender<Molecule>, mpsc::Receiver<Molecule>) =
-        mpsc::channel();
+    let (stream_tx, stream_rx) = mpsc::channel::<Molecule>(1024);
 
     thread::spawn(move || {
         let splat_path = std::path::Path::new("splatalogue_v3.db");
@@ -3007,7 +3017,7 @@ fn stream_molecules(freq_start: f64, freq_end: f64) -> Option<mpsc::Receiver<Mol
                             //println!("molecule {:?}", molecule.unwrap());
                             let mol = molecule.unwrap();
 
-                            match stream_tx.send(mol) {
+                            match stream_tx.blocking_send(mol) {
                                 Ok(()) => {}
                                 Err(err) => {
                                     println!("CRITICAL ERROR sending a molecule: {}", err);
@@ -3129,21 +3139,14 @@ fn remove_symlinks(server_path: Option<String>) {
     }
 }
 
-fn get_home_directory(home_dir: &Option<std::path::PathBuf>) -> HttpResponse {
-    match home_dir {
-        Some(path_buf) => get_directory(path_buf.to_path_buf()),
-        None => HttpResponse::NotFound()
-            .append_header(("Cache-Control", "no-cache, no-store, must-revalidate"))
-            .append_header(("Pragma", "no-cache"))
-            .append_header(("Expires", "0"))
-            .content_type("text/html")
-            .body(format!(
-                "<p><b>Critical Error</b>: home directory not found</p>"
-            )),
-    }
-}
-
+#[cfg(not(feature = "jvo"))]
 fn get_directory(path: std::path::PathBuf) -> HttpResponse {
+    // the browser navigates by splitting an absolute path: resolve relative paths and ".."
+    let path = match path.canonicalize() {
+        Ok(path) => path,
+        Err(_) => path,
+    };
+
     println!("scanning directory: {:?}", path);
 
     let mut ordered_entries = BTreeMap::new();
@@ -3153,7 +3156,11 @@ fn get_directory(path: std::path::PathBuf) -> HttpResponse {
             for entry in entries {
                 if let Ok(entry) = entry {
                     let file_name_buf = entry.file_name();
-                    let file_name = file_name_buf.to_str().unwrap();
+
+                    // skip names that are not valid UTF-8
+                    let Some(file_name) = file_name_buf.to_str() else {
+                        continue;
+                    };
 
                     if file_name.starts_with(".") {
                         continue;
@@ -3172,7 +3179,7 @@ fn get_directory(path: std::path::PathBuf) -> HttpResponse {
 
                             let dir_entry = json!({
                                 "type" : "dir",
-                                "name" : format!("{}", entry.file_name().into_string().unwrap()),
+                                "name" : file_name,
                                 "last_modified" : last_modified
                             });
 
@@ -3187,10 +3194,10 @@ fn get_directory(path: std::path::PathBuf) -> HttpResponse {
 
                             if ext == Some("fits")
                                 || ext == Some("FITS")
-                                || path.to_str().unwrap().ends_with(".fits.gz")
-                                || path.to_str().unwrap().ends_with(".FITS.GZ")
-                                || path.to_str().unwrap().ends_with(".fits.bz2")
-                                || path.to_str().unwrap().ends_with(".FITS.BZ2")
+                                || file_name.ends_with(".fits.gz")
+                                || file_name.ends_with(".FITS.GZ")
+                                || file_name.ends_with(".fits.bz2")
+                                || file_name.ends_with(".FITS.BZ2")
                             {
                                 let ts = match metadata.modified() {
                                     Ok(x) => x,
@@ -3201,7 +3208,7 @@ fn get_directory(path: std::path::PathBuf) -> HttpResponse {
 
                                 let file_entry = json!({
                                     "type" : "file",
-                                    "name" : format!("{}", entry.file_name().into_string().unwrap()),
+                                    "name" : file_name,
                                     "size" : metadata.len(),
                                     "last_modified" : last_modified
                                 });
@@ -3219,44 +3226,40 @@ fn get_directory(path: std::path::PathBuf) -> HttpResponse {
 
     //println!("{:?}", ordered_entries);
 
-    let mut contents = String::from("[");
-
-    for (_, entry) in &ordered_entries {
-        contents.push_str(&entry.to_string());
-        contents.push(',');
-    }
-
-    if !ordered_entries.is_empty() {
-        //remove the last comma
-        contents.pop();
-    }
-
-    contents.push(']');
+    let contents: Vec<serde_json::Value> = ordered_entries.into_values().collect();
 
     HttpResponse::Ok()
         .append_header(("Cache-Control", "no-cache, no-store, must-revalidate"))
         .append_header(("Pragma", "no-cache"))
         .append_header(("Expires", "0"))
         .content_type("application/json")
-        .body(format!(
-            "{{\"location\": \"{}\", \"contents\": {} }}",
-            path.display(),
-            contents
-        ))
+        .body(
+            json!({
+                "location" : path.to_string_lossy(),
+                "contents" : contents
+            })
+            .to_string(),
+        )
 }
 
+#[cfg(not(feature = "jvo"))]
 async fn directory_handler(
     state: web::Data<WsSessionState>,
     query: web::Query<HashMap<String, String>>,
 ) -> HttpResponse {
-    match query.get("dir") {
-        Some(x) => get_directory(std::path::PathBuf::from(x)),
-        None => {
-            let home_dir = &state.home_dir;
+    let path = match query.get("dir") {
+        Some(dir) => Some(std::path::PathBuf::from(dir)),
+        None => state.home_dir.clone(), //default location
+    };
 
-            //default location
-            get_home_directory(home_dir)
-        }
+    match path {
+        Some(path) => get_directory(path),
+        None => HttpResponse::NotFound()
+            .append_header(("Cache-Control", "no-cache, no-store, must-revalidate"))
+            .append_header(("Pragma", "no-cache"))
+            .append_header(("Expires", "0"))
+            .content_type("text/html")
+            .body("<p><b>Critical Error</b>: home directory not found</p>"),
     }
 }
 
@@ -3351,7 +3354,14 @@ async fn fitswebql_entry(
     match query.get("url") {
         Some(x) => {
             let dataset_id = Uuid::new_v3(&Uuid::NAMESPACE_URL, x.as_bytes());
-            println!("external URL: {}, uuid: {}", x, dataset_id);
+            println!("external URL: {:?}, uuid: {}", x, dataset_id);
+
+            if !download::is_http_url(x) {
+                return Ok(HttpResponse::BadRequest()
+                    .content_type("text/plain")
+                    .body("only http:// and https:// URLs are supported"));
+            }
+
             return Ok(external_fits(
                 &fitswebql_path,
                 x,
@@ -3474,6 +3484,16 @@ async fn fitswebql_entry(
         &server,
     ));
 
+    //files in different directories may have the same name
+    #[cfg(not(feature = "jvo"))]
+    let local_id: Vec<String> = dataset_id
+        .iter()
+        .map(|name| local_dataset_id(&dir, name, &ext))
+        .collect();
+
+    #[cfg(not(feature = "jvo"))]
+    let dataset_id: Vec<&str> = local_id.iter().map(|id| id.as_str()).collect();
+
     //local (Personal Edition)
     #[cfg(not(feature = "jvo"))]
     return Ok(internal_fits(
@@ -3545,7 +3565,7 @@ async fn get_image(req: HttpRequest) -> Result<HttpResponse, Error> {
                     .append_header(("Pragma", "no-cache"))
                     .append_header(("Expires", "0"))
                     .content_type("text/html")
-                    .body(format!("<p><b>RwLock timeout</b>: {} not available yet</p>", dataset_id)));
+                    .body(format!("<p><b>RwLock timeout</b>: {} not available yet</p>", escape_html(dataset_id))));
             }
         };
 
@@ -3563,7 +3583,7 @@ async fn get_image(req: HttpRequest) -> Result<HttpResponse, Error> {
             .content_type("text/html")
             .body(format!(
                 "<p><b>RwLock timeout</b>: {} not available yet</p>",
-                dataset_id
+                escape_html(dataset_id)
             )));
     }
 
@@ -3591,6 +3611,12 @@ async fn get_image(req: HttpRequest) -> Result<HttpResponse, Error> {
                 .append_header(("Expires", "0"))
                 .content_type("text/html")
                 .body(format!("UNSUPPORTED MEDIA TYPE"))),
+            fits::STATUS_INCOMPLETE => Ok(HttpResponse::UnprocessableEntity()
+                .append_header(("Cache-Control", "no-cache, no-store, must-revalidate"))
+                .append_header(("Pragma", "no-cache"))
+                .append_header(("Expires", "0"))
+                .content_type("text/html")
+                .body(format!("INCOMPLETE FITS DATA"))),
             500 => Ok(HttpResponse::InternalServerError()
                 .append_header(("Cache-Control", "no-cache, no-store, must-revalidate"))
                 .append_header(("Pragma", "no-cache"))
@@ -3650,7 +3676,7 @@ async fn get_spectrum(query: web::Query<HashMap<String, String>>) -> HttpRespons
                     .append_header(("Pragma", "no-cache"))
                     .append_header(("Expires", "0"))
                     .content_type("text/html")
-                    .body(format!("<p><b>RwLock timeout</b>: {} not available yet</p>", dataset_id));
+                    .body(format!("<p><b>RwLock timeout</b>: {} not available yet</p>", escape_html(dataset_id)));
             }
         };
 
@@ -3668,7 +3694,7 @@ async fn get_spectrum(query: web::Query<HashMap<String, String>>) -> HttpRespons
             .content_type("text/html")
             .body(format!(
                 "<p><b>RwLock timeout</b>: {} not available yet</p>",
-                dataset_id
+                escape_html(dataset_id)
             ));
     }
 
@@ -3707,10 +3733,11 @@ impl Stream for MoleculeStream {
 
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut futures::task::Context<'_>,
+        cx: &mut futures::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        match self.rx.recv() {
-            Ok(molecule) => {
+        match self.rx.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(molecule)) => {
                 //println!("{:?}", molecule);
 
                 if self.first {
@@ -3729,9 +3756,9 @@ impl Stream for MoleculeStream {
                     ))))
                 }
             }
-            Err(err) => {
+            Poll::Ready(None) => {
                 if self.end_transmission {
-                    println!("MoleculeStream: {}, terminating transmission", err);
+                    println!("MoleculeStream: terminating transmission");
                     Poll::Ready(None)
                 } else {
                     self.end_transmission = true;
@@ -3834,7 +3861,7 @@ async fn get_molecules(query: web::Query<HashMap<String, String>>) -> HttpRespon
                     .content_type("text/html")
                     .body(format!(
                         "<p><b>RwLock timeout</b>: {} not available yet</p>",
-                        dataset_id
+                        escape_html(dataset_id)
                     ));
             }
         };
@@ -3848,7 +3875,7 @@ async fn get_molecules(query: web::Query<HashMap<String, String>>) -> HttpRespon
                     .content_type("text/html")
                     .body(format!(
                         "<p><b>spectral lines for {} not available yet</p>",
-                        dataset_id
+                        escape_html(dataset_id)
                     ))
             } else {
                 HttpResponse::NotFound()
@@ -3918,21 +3945,12 @@ impl FITSDataStream {
 impl Stream for FITSDataStream {
     type Item = Bytes;
 
+    // must not block: a worker thread serves many connections
     fn poll_next(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut futures::task::Context<'_>,
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut futures::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        match self.rx.recv() {
-            Ok(v) => {
-                //print!("partial FITS chunk length: {}", v.len());
-                Poll::Ready(Some(Bytes::from(v)))
-            }
-            Err(err) => {
-                println!("FITSDataStream: {}, terminating transmission", err);
-
-                Poll::Ready(None)
-            }
-        }
+        self.rx.poll_recv(cx).map(|data| data.map(Bytes::from))
     }
 }
 
@@ -4175,7 +4193,7 @@ async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
                         .content_type("text/html")
                         .body(format!(
                             "<p><b>Critical Error</b>: get_fits/{} not found in DATASETS</p>",
-                            entry
+                            escape_html(entry)
                         ));
                 }
             };
@@ -4189,7 +4207,10 @@ async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
                     Some(region) => {
                         let mut header = Header::new_gnu();
                         if let Err(err) =
-                            header.set_path(format!("{}-subregion.fits", entry.replace("/", "_")))
+                            header.set_path(format!(
+                                "{}-subregion.fits",
+                                dataset_name(entry).replace("/", "_")
+                            ))
                         {
                             println!("Critical Error: get_fits/tar/set_path error: {}", err);
 
@@ -4203,7 +4224,7 @@ async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
                                 .content_type("text/html")
                                 .body(format!(
                                     "<p><b>Critical Error</b>: get_fits/tar/set_path error: {}</p>",
-                                    err
+                                    escape_html(&err.to_string())
                                 ));
                         }
 
@@ -4282,12 +4303,12 @@ async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
                 if f.len() > 0 {
                     String::from(f)
                 } else {
-                    format!("{}.fits", entry.replace("/", "_"))
+                    format!("{}.fits", dataset_name(entry).replace("/", "_"))
                 }
             }
             None => {
                 full_download = false;
-                format!("{}.fits", entry.replace("/", "_"))
+                format!("{}.fits", dataset_name(entry).replace("/", "_"))
             }
         };
 
@@ -4321,7 +4342,7 @@ async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
                     .content_type("text/html")
                     .body(format!(
                         "<p><b>Critical Error</b>: get_fits/{} not found in DATASETS</p>",
-                        entry
+                        escape_html(entry)
                     ));
             }
         };
@@ -4339,7 +4360,7 @@ async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
 
                         let disposition_filename = format!(
                             "attachment; filename={}-subregion.fits",
-                            entry.replace("/", "_")
+                            dataset_name(entry).replace("/", "_")
                         );
 
                         return HttpResponse::Ok()
@@ -4361,7 +4382,7 @@ async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
                             .content_type("text/html")
                             .body(format!(
                                 "<p><b>Critical Error</b>: get_fits: {} contains no data</p>",
-                                entry
+                                escape_html(entry)
                             ));
                     }
                 }
@@ -4391,7 +4412,7 @@ async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
                             .content_type("text/html")
                             .body(format!(
                                 "<p><b>Critical Error</b>: get_fits: {} contains no data</p>",
-                                entry
+                                escape_html(entry)
                             ));
                     }
                 }
@@ -4404,19 +4425,80 @@ async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
                 .content_type("text/html")
                 .body(format!(
                     "<p><b>Critical Error</b>: get_fits: {} contains no data</p>",
-                    entry
+                    escape_html(entry)
                 ))
+        }
+    }
+}
+
+/// accepts plain (unquoted) SQL identifiers only: ASCII letters, digits and underscores
+#[cfg(any(feature = "jvo", test))]
+fn is_sql_identifier(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// accepts "table" or "schema.table"; table names cannot be passed as SQL query parameters
+#[cfg(any(feature = "jvo", test))]
+fn is_sql_table_name(name: &str) -> bool {
+    name.split('.').count() <= 2 && name.split('.').all(is_sql_identifier)
+}
+
+#[cfg(test)]
+mod sql_name_tests {
+    use super::{is_sql_identifier, is_sql_table_name};
+
+    #[test]
+    fn accepts_plain_names() {
+        for name in ["alma", "hsc_pdr2", "spcam", "_x1"] {
+            assert!(is_sql_identifier(name), "{}", name);
+        }
+
+        for name in ["cube", "fugin.fugin_cube", "SFP.cube"] {
+            assert!(is_sql_table_name(name), "{}", name);
+        }
+    }
+
+    #[test]
+    fn rejects_injection_attempts() {
+        for name in ["", "1x", "x?host=evil.example", "alma/../x", "a b", "a.b", "é"] {
+            assert!(!is_sql_identifier(name), "{}", name);
+        }
+
+        for name in [
+            "",
+            ".",
+            "a.",
+            "a.b.c",
+            "cube;",
+            "cube--",
+            "cube WHERE 1=1",
+            "(SELECT 1)",
+            "cube\"",
+            "../cube",
+        ] {
+            assert!(!is_sql_table_name(name), "{}", name);
         }
     }
 }
 
 #[cfg(feature = "jvo")]
 fn get_jvo_path(dataset_id: &String, db: &str, table: &str) -> Option<std::path::PathBuf> {
-    let connection_url = format!("postgresql://{}@{}/{}", JVO_USER, JVO_HOST, db);
+    // db and table come straight from the HTTP query string
+    if !is_sql_identifier(db) || !is_sql_table_name(table) {
+        println!("rejecting an invalid db/table name: {:?}/{:?}", db, table);
+        return None;
+    }
 
-    println!("PostgreSQL connection URL: {}", connection_url);
+    println!("connecting to the PostgreSQL database {}", db);
 
-    match Client::connect(&connection_url, NoTls) {
+    // no connection URL: a crafted db name could override the host, user etc.
+    match Client::configure()
+        .user(JVO_USER)
+        .host(JVO_HOST)
+        .dbname(db)
+        .connect(NoTls)
+    {
         Ok(mut client) => {
             println!("connected to PostgreSQL");
 
@@ -4426,9 +4508,9 @@ fn get_jvo_path(dataset_id: &String, db: &str, table: &str) -> Option<std::path:
                 _ => dataset_id.clone(),
             };
 
-            let sql = format!("SELECT path FROM {} WHERE data_id = '{}';", table, data_id);
-            println!("SQL: {}", sql);
-            let res = client.query(sql.as_str(), &[]);
+            let sql = format!("SELECT path FROM {} WHERE data_id = $1;", table);
+            println!("SQL: {}, data_id: {:?}", sql, data_id);
+            let res = client.query(sql.as_str(), &[&data_id]);
 
             match res {
                 Ok(rows) => {
@@ -4544,6 +4626,7 @@ fn external_fits(
                     &"".to_owned(),
                     &my_url.clone(),
                     &my_server,
+                    false,
                 )
             };
 
@@ -4572,6 +4655,83 @@ fn external_fits(
     };
 
     http_fits_response(&fitswebql_path, &vec![dataset_id], false, has_fits)
+}
+
+/// The id of a local file, used as a key for both the datasets and the cache files.
+/// It changes if the file is replaced (or still being copied), so that stale data is never used.
+#[cfg(not(feature = "jvo"))]
+fn local_dataset_id(dir: &str, name: &str, ext: &str) -> String {
+    let path = std::path::PathBuf::from(format!("{}/{}.{}", dir, name, ext));
+    let path = path.canonicalize().unwrap_or(path);
+
+    let version = path.metadata().ok().map(|x| {
+        let modified = x
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |t| t.as_nanos());
+
+        (x.len(), modified)
+    });
+
+    let key = format!("{}|{:?}", path.display(), version);
+    let hash = Uuid::new_v3(&Uuid::NAMESPACE_URL, key.as_bytes())
+        .simple()
+        .to_string();
+
+    format!("{}~{}", name, &hash[..16])
+}
+
+/// The original name of a dataset, without the suffix added by local_dataset_id()
+fn dataset_name(id: &str) -> &str {
+    match id.rsplit_once('~') {
+        Some((name, hash))
+            if hash.len() == 16
+                && hash
+                    .bytes()
+                    .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            name
+        }
+        _ => id,
+    }
+}
+
+#[cfg(all(test, not(feature = "jvo")))]
+mod dataset_id_tests {
+    use super::{dataset_name, local_dataset_id};
+
+    #[test]
+    fn ids_follow_the_file() {
+        let root = std::env::temp_dir().join(format!("fitswebql-{}", uuid::Uuid::new_v4()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("cube.fits"), "1").unwrap();
+        std::fs::write(b.join("cube.fits"), "1").unwrap();
+
+        let id = |dir: &std::path::Path| local_dataset_id(dir.to_str().unwrap(), "cube", "fits");
+        let first = id(&a);
+
+        assert_ne!(first, id(&b));
+        assert_eq!(first, id(&a));
+        assert_eq!(first, id(&b.join("../a"))); //the same file
+        assert_eq!(dataset_name(&first), "cube");
+
+        std::fs::write(a.join("cube.fits"), "22").unwrap();
+        assert_ne!(first, id(&a)); //replaced
+
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_ne!(first, id(&a)); //missing
+    }
+
+    #[test]
+    fn other_names_are_unchanged() {
+        for id in ["ALMA01000000", "x~y", "a~0123456789ABCDEF", "~", ""] {
+            assert_eq!(dataset_name(id), id);
+        }
+        assert_eq!(dataset_name("a~b~0123456789abcdef"), "a~b");
+    }
 }
 
 fn internal_fits(
@@ -4628,8 +4788,12 @@ fn internal_fits(
             //load FITS data in a new thread
             thread::spawn(move || {
                 #[cfg(not(feature = "jvo"))]
-                let filepath =
-                    std::path::PathBuf::from(&format!("{}/{}.{}", my_dir, my_data_id, my_ext));
+                let filepath = std::path::PathBuf::from(&format!(
+                    "{}/{}.{}",
+                    my_dir,
+                    dataset_name(&my_data_id),
+                    my_ext
+                ));
 
                 #[cfg(feature = "jvo")]
                 let filepath = {
@@ -4640,7 +4804,9 @@ fn internal_fits(
                         Some(buf) => buf,
                         None => std::path::PathBuf::from(&format!(
                             "{}/{}.{}",
-                            my_dir, my_data_id, my_ext
+                            my_dir,
+                            my_data_id.replace("/", "_"), //the same as other cache files
+                            my_ext
                         )),
                     }
                 };
@@ -4681,6 +4847,38 @@ fn internal_fits(
     }
 
     http_fits_response(&fitswebql_path, &dataset_id, composite, has_fits)
+}
+
+/// escape text for use inside HTML elements and quoted attributes
+fn escape_html(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+
+    for c in text.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(c),
+        }
+    }
+
+    escaped
+}
+
+#[cfg(test)]
+mod escape_html_tests {
+    use super::escape_html;
+
+    #[test]
+    fn escapes_markup_only() {
+        assert_eq!(escape_html("ALMA01000000-α_1.2"), "ALMA01000000-α_1.2");
+        assert_eq!(
+            escape_html("x'><b a=\"1\">&"),
+            "x&#39;&gt;&lt;b a=&quot;1&quot;&gt;&amp;"
+        );
+    }
 }
 
 fn http_fits_response(
@@ -4900,10 +5098,10 @@ fn http_fits_response(
     ));
 
     if dataset_id.len() == 1 {
-        html.push_str(&format!("data-datasetId='{}' ", dataset_id[0]));
+        html.push_str(&format!("data-datasetId='{}' ", escape_html(dataset_id[0])));
     } else {
         for i in 0..dataset_id.len() {
-            html.push_str(&format!("data-datasetId{}='{}' ", i + 1, dataset_id[i]));
+            html.push_str(&format!("data-datasetId{}='{}' ", i + 1, escape_html(dataset_id[i])));
         }
 
         if composite && dataset_id.len() <= 3 {
@@ -4911,7 +5109,7 @@ fn http_fits_response(
         }
     }
 
-    html.push_str(&format!("data-root-path='/{}/' data-server-version='{}' data-server-string='{}' data-server-mode='{}' data-has-fits='{}'></div>\n", fitswebql_path, VERSION_STRING, SERVER_STRING, SERVER_MODE, has_fits));
+    html.push_str(&format!("data-root-path='/{}/' data-server-version='{}' data-server-string='{}' data-server-mode='{}' data-has-fits='{}'></div>\n", escape_html(fitswebql_path), VERSION_STRING, SERVER_STRING, SERVER_MODE, has_fits));
 
     // scrollIntoView with ZenScroll (the original one does not work in Safari)
     html.push_str("<script src=\"https://cdn.jsdelivr.net/gh/jvo203/fits_web_ql/htdocs/fitswebql/zenscroll-min.js\"></script>\n");
@@ -5047,6 +5245,7 @@ fn get_memory_usage() -> (usize, usize, usize) {
 }
 
 /// formats a file modification time in UTC, in the same layout as chrono's "%c" (e.g. "Sun Jul  8 00:34:59 2001")
+#[cfg(any(not(feature = "jvo"), test))]
 fn format_last_modified(ts: SystemTime) -> String {
     match jiff::Timestamp::try_from(ts) {
         Ok(ts) => ts.strftime("%a %b %e %H:%M:%S %Y").to_string(),
@@ -5168,6 +5367,7 @@ async fn main() {
     let mut server_path = String::from(SERVER_PATH);
     let mut server_address = String::from(SERVER_ADDRESS);
     let mut home_dir = dirs::home_dir();
+    let mut allowed_hosts: Vec<String> = Vec::new();
     let args: Vec<String> = env::args().collect();
 
     if args.len() > 2 {
@@ -5195,6 +5395,10 @@ async fn main() {
                 server_address = value.clone();
             }
 
+            if key == "--allow-host" {
+                allowed_hosts.push(value.clone());
+            }
+
             if key == "--home" {
                 let path = std::path::PathBuf::from(value);
 
@@ -5208,6 +5412,11 @@ async fn main() {
                 }
             }
         }
+    }
+
+    if args.iter().any(|arg| arg == "--allow-private-urls") {
+        println!("allowing FITS downloads from private network addresses");
+        download::ALLOW_PRIVATE_URLS.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     println!(
@@ -5235,6 +5444,16 @@ async fn main() {
 
     let actix_server_path = server_path.clone();
 
+    let request_guard = {
+        let mut hosts = request_guard::AllowedHosts::new(&server_address);
+
+        for host in &allowed_hosts {
+            hosts.allow(host);
+        }
+
+        Data::new(hosts)
+    };
+
     let task = HttpServer::new(
         move || {
             // WebSocket sessions state
@@ -5245,6 +5464,8 @@ async fn main() {
 
             App::new()
                 .app_data(state)
+                .app_data(request_guard.clone())
+                .wrap(from_fn(request_guard::check_request))
                 .wrap(Logger::new("%t %a %{User-Agent}i %r")
                     .exclude("/")
                     .exclude("/fitswebql/get_molecules")
@@ -5257,7 +5478,11 @@ async fn main() {
                 .wrap(Compress::default())
                 .route("/{path}/FITSWebQL.html", web::get().to(fitswebql_entry))
                 .service(web::resource("/{path}/websocket/{id}").to(websocket_entry))                
-                .route("/get_directory", web::get().to(directory_handler))
+                .configure(|_cfg| {
+                    // the public server has no directory browser
+                    #[cfg(not(feature = "jvo"))]
+                    _cfg.route("/get_directory", web::get().to(directory_handler));
+                })
                 .route("/{path}/get_image", web::get().to(get_image))
                 .route("/{path}/get_spectrum", web::get().to(get_spectrum))
                 .route("/{path}/get_molecules", web::get().to(get_molecules))

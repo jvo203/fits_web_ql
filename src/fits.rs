@@ -54,7 +54,6 @@ use zfp_sys::*;
 #[cfg(feature = "zfp")]
 use wincode_derive::SchemaRead;
 
-#[cfg(feature = "zfp")]
 use std::sync::atomic::AtomicBool;
 
 #[cfg(feature = "zfp")]
@@ -175,7 +174,23 @@ fn zfp_decompress_float_array2d(
     let zfp = unsafe { zfp_stream_open(std::ptr::null_mut() as *mut bitstream) };
 
     /* set compression mode and parameters */
-    unsafe { zfp_stream_set_rate(zfp, rate, data_type, 2, 0) };
+    let rate = unsafe { zfp_stream_set_rate(zfp, rate, data_type, 2, 0) };
+
+    /* zfp does not check the buffer size: a damaged cache file would crash the server */
+    let required = (nx.div_ceil(4) * ny.div_ceil(4)) as f64 * 16.0 * rate / 8.0; //4x4 blocks [bytes]
+    if !((buffer.len() as f64) >= required) {
+        unsafe {
+            zfp_field_free(field);
+            zfp_stream_close(zfp);
+        }
+
+        return Err(format!(
+            "a damaged zfp array: {} bytes found, {} expected",
+            buffer.len(),
+            required
+        ));
+    }
+
     /*let tolerance = 1.0e-3;
     unsafe { zfp_stream_set_accuracy(zfp, tolerance) };*/
     /*unsafe { zfp_stream_set_precision(zfp, precision) };*/
@@ -255,6 +270,13 @@ pub const VIDEO_PIXEL_COUNT_LIMIT: u64 = 720 * 480;
 
 const FITS_CHUNK_LENGTH: usize = 2880;
 const FITS_LINE_LENGTH: usize = 80;
+
+/// the approximate size of FITS chunks streamed over HTTP
+const STREAM_CHUNK_LENGTH: usize = 256 * 1024;
+
+/// the maximum number of chunks waiting for a (slow) HTTP client; the file reading threads pause
+/// when the queue is full
+const STREAM_QUEUE_LENGTH: usize = 16;
 
 const NBINS: usize = 1024;
 const NBINS2: usize = 16 * 1024;
@@ -386,6 +408,9 @@ struct FITSImage {
     alpha: Vec<u8>, //lz4-compressed alpha channel
 }
 
+//HTTP status of datasets with missing data
+pub const STATUS_INCOMPLETE: u16 = 422;
+
 impl FITS {
     pub fn new(id: &String, url: &String, flux: &String) -> FITS {
         let obj_name = match Uuid::parse_str(id) {
@@ -514,6 +539,7 @@ impl FITS {
 
         let total = self.depth;
         let frame_count: AtomicIsize = AtomicIsize::new(0);
+        let success: AtomicBool = AtomicBool::new(true);
 
         let watch = Instant::now();
 
@@ -611,57 +637,18 @@ impl FITS {
                     };
 
                     //parallel read at offset
-                    let bytes_read = match f.read_at(offset as u64, dst) {
-                        Ok(size) => size,
-                        Err(_err) => {
-                            // print!("read_at error: {}", err);
-                            // 0
-
-                            // read data in 256KB chunks straight into the destination
-                            let chunk_size: usize = 256 * 1024;
-                            let mut bytes_read = 0;
-
-                            for chunk_offset in (offset..offset + frame_size).step_by(chunk_size) {
-                                let buf_size = chunk_size.min(offset + frame_size - chunk_offset);
-                                let start = chunk_offset - offset;
-                                let data_chunk = &mut dst[start..start + buf_size];
-
-                                bytes_read += match f.read_at(chunk_offset as u64, data_chunk) {
-                                    Ok(size) => size,
-                                    Err(err) => {
-                                        print!(
-                                            "read_at error: {}, chunk_offset: {}, buf_size: {}",
-                                            err, chunk_offset, buf_size
-                                        );
-                                        0
-                                    }
-                                };
-                            }
-
-                            if bytes_read != frame_size {
-                                println!(
-                                    "read_at error: {} bytes read, {} bytes expected",
-                                    bytes_read, frame_size
-                                );
-                                0
-                            } else {
-                                bytes_read
-                            }
-                        }
-                    };
+                    if let Err(err) = read_fully_at(&f, offset as u64, dst) {
+                        println!(
+                            "CRITICAL ERROR {:?}: cannot read {} bytes @ frame {}: {}",
+                            filepath, frame_size, frame, err
+                        );
+                        success.store(false, Ordering::SeqCst);
+                        return Vec::new();
+                    }
 
                     let tid = match pool.current_thread_index() {
                         Some(tid) => tid,
                         None => 0,
-                    };
-
-                    //println!("tid: {}, frame: {}, offset: {}, bytes read: {}", tid, frame, offset, bytes_read);
-
-                    if bytes_read != frame_size {
-                        println!(
-                            "CRITICAL ERROR {:?}: read {} bytes @ frame {}, requested {} bytes",
-                            filepath, bytes_read, frame, frame_size
-                        );
                     };
 
                     //parallel data processing
@@ -758,6 +745,11 @@ impl FITS {
                 })
                 .collect()
         });
+
+        //do not mix incomplete data with a subsequent read from another source
+        if !success.load(Ordering::SeqCst) {
+            return false;
+        }
 
         self.data_f16 = gather_f16;
 
@@ -974,7 +966,7 @@ impl FITS {
                                                         &zfp_frame.mask,
                                                         self.width * self.height,
                                                     ) {
-                                                        Ok(mask) => {
+                                                        Ok(mask) if mask.len() == self.width * self.height => {
                                                             //parallel data processing
                                                             let frame_min = zfp_frame.frame_min;
                                                             let frame_max = zfp_frame.frame_max;
@@ -1090,8 +1082,8 @@ impl FITS {
                                                                 current_frame_count,
                                                             );
                                                         }
-                                                        Err(err) => {
-                                                            println!("{}", err);
+                                                        res => {
+                                                            println!("damaged mask: {:?}", res.err());
                                                             success
                                                                 .fetch_and(false, Ordering::SeqCst);
                                                         }
@@ -1125,6 +1117,11 @@ impl FITS {
                 })
                 .collect()
         });
+
+        //do not mix incomplete data with a subsequent read from another source
+        if !success.load(Ordering::SeqCst) {
+            return false;
+        }
 
         self.data_f16 = gather_f16;
 
@@ -1179,7 +1176,7 @@ impl FITS {
 
         println!("[zfp_decompress] elapsed time: {:?}", watch.elapsed());
 
-        success.load(Ordering::SeqCst)
+        true
     }
 
     fn read_from_cache(
@@ -1341,7 +1338,7 @@ impl FITS {
                         JVO_FITS_SERVER, JVO_FITS_DB, id
                     );
 
-                    return FITS::from_url(&id, &flux, &url, &server);
+                    return FITS::from_url(&id, &flux, &url, &server, true);
                 }
             }
         };
@@ -1428,6 +1425,12 @@ impl FITS {
             }
         }
 
+        if !fits.has_valid_dimensions() {
+            println!("CRITICAL ERROR {}: unsupported FITS dimensions/BITPIX", id);
+            fits.status_code = 415;
+            return fits;
+        }
+
         //test for frequency/velocity
         fits.frame_reference_unit();
         fits.frame_reference_type();
@@ -1471,6 +1474,19 @@ impl FITS {
 
         let total = fits.depth;
 
+        //an incomplete file (i.e. an interrupted copy); the padding at the end is optional
+        let expected = (no_hdu as u64) * (FITS_CHUNK_LENGTH as u64)
+            + (frame_size as u64).saturating_mul(total as u64);
+
+        if !is_compressed && fits.filesize < expected {
+            println!(
+                "CRITICAL ERROR {:?}: incomplete FITS file, {} bytes found, at least {} expected",
+                filepath, fits.filesize, expected
+            );
+            fits.status_code = STATUS_INCOMPLETE;
+            return fits;
+        }
+
         let cdelt3 = {
             if fits.has_velocity && fits.depth > 1 {
                 fits.cdelt3 * fits.frame_multiplier / 1000.0
@@ -1484,6 +1500,16 @@ impl FITS {
         //check if bitpix == -32 and the F16 half-float cache file exists
         let filename = format!("{}/{}.bin", FITSCACHE, id.replace("/", "_"));
         let binpath = std::path::Path::new(&filename);
+
+        //discard a damaged cache file, the original data will be used instead
+        if fits.bitpix == -32
+            && binpath
+                .metadata()
+                .is_ok_and(|x| x.len() != (frame_size / 2 * total) as u64)
+        {
+            println!("{}: removing an incomplete half-float cache file", id);
+            let _ = std::fs::remove_file(binpath);
+        }
 
         #[cfg(not(feature = "zfp"))]
         let read_from_zfp = false;
@@ -1595,7 +1621,7 @@ impl FITS {
                             "CRITICAL ERROR not all FITS cube frames have been read: {}/{}",
                             frame, fits.depth
                         );
-                        fits.status_code = 500;
+                        fits.status_code = STATUS_INCOMPLETE;
                         return fits;
                     }
                 }
@@ -1671,6 +1697,7 @@ impl FITS {
         flux: &String,
         url: &String,
         server: &Addr<server::SessionServer>,
+        trusted: bool, // false: a user-supplied URL
     ) -> FITS {
         let mut fits = FITS::new(id, url, flux);
         fits.is_dummy = false;
@@ -1705,6 +1732,15 @@ impl FITS {
         match easy.fail_on_error(true) {
             Ok(_) => {}
             Err(err) => println!("curl::fail_on_error: {}", err),
+        }
+
+        if !trusted {
+            if let Err(err) = download::restrict_transfer(&easy) {
+                println!("CRITICAL ERROR cannot restrict a URL transfer: {}", err);
+                fits.status_code = 500;
+                let _ = std::fs::remove_file(tmp);
+                return fits;
+            }
         }
 
         let mut header: Vec<u8> = Vec::new();
@@ -1862,6 +1898,13 @@ impl FITS {
 
                             no_hdu = no_hdu + 1;
 
+                            if !trusted && no_hdu > download::MAX_HEADER_BLOCKS {
+                                println!("CRITICAL ERROR {}: the FITS header is too long", id);
+                                fits.status_code = 415;
+                                //terminate the transfer early
+                                return Ok(0);
+                            }
+
                             //parse a FITS header chunk
                             match fits.parse_fits_header_chunk(&chunk) {
                                 Ok(x) => end = x,
@@ -1882,6 +1925,16 @@ impl FITS {
                             }
 
                             if end {
+                                if !fits.has_valid_dimensions() {
+                                    println!(
+                                        "CRITICAL ERROR {}: unsupported FITS dimensions/BITPIX",
+                                        id
+                                    );
+                                    fits.status_code = 415;
+                                    //terminate the transfer early
+                                    return Ok(0);
+                                }
+
                                 //test for frequency/velocity
                                 fits.frame_reference_unit();
                                 fits.frame_reference_type();
@@ -1948,13 +2001,20 @@ impl FITS {
                                 }
                             }
                         }
+
+                        //any trailing HDUs go to the cache file only
+                        if fits.has_data {
+                            buffer.clear();
+                        }
                     };
 
                     Ok(data.len())
                 })
                 .unwrap();
 
-            let _ = transfer.perform();
+            if let Err(err) = transfer.perform() {
+                println!("{}: the transfer has failed: {}", id, err);
+            }
         }
 
         println!(
@@ -1962,6 +2022,11 @@ impl FITS {
             buffer.len(),
             fits.has_data
         );
+
+        if fits.has_header && !fits.has_data {
+            println!("CRITICAL ERROR {}: incomplete FITS download", id);
+            fits.status_code = STATUS_INCOMPLETE;
+        }
 
         if fits.has_data {
             if !fits.pixels.is_empty() && !fits.mask.is_empty() {
@@ -2041,6 +2106,26 @@ impl FITS {
             elapsed: Instant::now().duration_since(self.created),
             dataset_id: self.dataset_id.clone(),
         });
+    }
+
+    /// The header is untrusted: reject dimensions that would overflow the buffer sizes.
+    /// The native code (SIMD, libyuv) uses i32 pixel offsets without bounds checks.
+    fn has_valid_dimensions(&self) -> bool {
+        if !matches!(self.bitpix, 8 | 16 | 32 | -32 | -64) {
+            return false;
+        }
+
+        let plane = match self.width.checked_mul(self.height) {
+            Some(plane) if plane > 0 && plane <= i32::MAX as usize => plane,
+            _ => return false,
+        };
+
+        self.depth > 0
+            && self.depth <= i32::MAX as usize
+            && plane
+                .checked_mul(self.depth)
+                .and_then(|x| x.checked_mul((self.bitpix.abs() / 8) as usize))
+                .is_some_and(|size| size <= i64::MAX as usize)
     }
 
     fn init_data_storage(&mut self) -> usize {
@@ -5269,9 +5354,7 @@ impl FITS {
         // calls to `std::mem::forget` with a value that implements `Copy` does nothing
         // mem::forget(ret); // img and ret are the same
 
-        let stride_u = raw.stride[1];
-        let stride_v = raw.stride[2];
-        let count = stride_u * stride_v;
+        let count = chroma_plane_size(&raw);
 
         let mut y: Vec<u8> = match self.data_to_luminance(frame, flux) {
             Some(y) => y,
@@ -5283,8 +5366,8 @@ impl FITS {
         self.resize_and_invert(&y, &mut dst, width, height, libyuv_FilterMode_kFilterBox);
         y = dst;
 
-        let u: &[u8] = &vec![128; count as usize];
-        let v: &[u8] = &vec![128; count as usize];
+        let u: &[u8] = &vec![128; count];
+        let v: &[u8] = &vec![128; count];
 
         raw.planes[0] = unsafe { mem::transmute(y.as_ptr()) };
         raw.planes[1] = unsafe { mem::transmute(u.as_ptr()) };
@@ -5754,12 +5837,10 @@ impl FITS {
         print!("dimx: {}, dimy: {}, {:#?}", dimx, dimy, raw);
 
         //I420
-        let stride_u = raw.stride[1];
-        let stride_v = raw.stride[2];
-        let count = stride_u * stride_v;
+        let count = chroma_plane_size(&raw);
 
-        let u: &[u8] = &vec![128; count as usize];
-        let v: &[u8] = &vec![128; count as usize];
+        let u: &[u8] = &vec![128; count];
+        let v: &[u8] = &vec![128; count];
 
         raw.planes[0] = unsafe { mem::transmute(y.as_ptr()) };
         raw.planes[1] = unsafe { mem::transmute(u.as_ptr()) };
@@ -6202,15 +6283,13 @@ impl FITS {
 
         //let y : &[u8] = &vec![128; pixel_count as usize];
         //I420
-        let stride_u = raw.stride[1];
-        let stride_v = raw.stride[2];
-        let count = stride_u * stride_v;
+        let count = chroma_plane_size(&raw);
 
         /*let u : &[u8] = &vec![128; (pixel_count/4) as usize];
         let v : &[u8] = &vec![128; (pixel_count/4) as usize];*/
 
-        let u: &[u8] = &vec![128; count as usize];
-        let v: &[u8] = &vec![128; count as usize];
+        let u: &[u8] = &vec![128; count];
+        let v: &[u8] = &vec![128; count];
 
         raw.planes[0] = unsafe { mem::transmute(y.as_ptr()) };
         raw.planes[1] = unsafe { mem::transmute(u.as_ptr()) };
@@ -7411,173 +7490,59 @@ impl FITS {
         return (ra, dec);
     }
 
+    /// Converts a range on the spectral axis into (first, last) 0-based channels.
+    /// The viewer always sends axis values: [Hz], [m/s], or the header's own units if the
+    /// axis type is unknown (without CRVAL3 & co. these are simply 1-based channel numbers).
     pub fn get_spectrum_range(
         &self,
         frame_start: f64,
         frame_end: f64,
         ref_freq: f64,
     ) -> Option<(usize, usize)> {
-        if self.depth > 1 {
-            if self.has_velocity && ref_freq > 0.0 {
-                return Some(self.get_freq2vel_bounds(frame_start, frame_end, ref_freq));
-            };
-
-            if self.has_frequency && ref_freq > 0.0 {
-                return Some(self.get_frequency_bounds(frame_start, frame_end));
-            };
-
-            if self.has_velocity {
-                return Some(self.get_velocity_bounds(frame_start, frame_end));
-            }
-        } else {
+        if self.depth <= 1 {
             return Some((0, 0));
-        };
+        }
 
-        /*
-        //a default empty range
-        None
-        */
-        //by default return the original range as index numbers - 1
-        let mut start = frame_start.round() as usize - 1;
-        let mut end = frame_end.round() as usize - 1;
+        if self.has_velocity && ref_freq > 0.0 {
+            //frequencies on a velocity axis
+            return Some(self.get_channel_bounds(
+                FITS::freq2vel(frame_start, ref_freq),
+                FITS::freq2vel(frame_end, ref_freq),
+            ));
+        }
 
-        if end < start {
-            let tmp = start;
-            start = end;
-            end = tmp;
-        };
+        if self.has_frequency && !self.has_velocity && !(frame_start > 0.0 && frame_end > 0.0) {
+            //no valid frequencies: use the whole range
+            return Some((0, self.depth - 1));
+        }
 
-        start = start.max(0);
-        start = start.min(self.depth - 1);
-
-        end = end.max(0);
-        end = end.min(self.depth - 1);
-
-        Some((start, end))
+        Some(self.get_channel_bounds(frame_start, frame_end))
     }
 
-    fn get_freq2vel_bounds(
-        &self,
-        frame_start: f64,
-        frame_end: f64,
-        ref_freq: f64,
-    ) -> (usize, usize) {
+    //the relativistic velocity [m/s]
+    fn freq2vel(freq: f64, ref_freq: f64) -> f64 {
         let c = 299792458_f64; //speed of light [m/s]
+        let f_ratio = freq / ref_freq;
 
-        let f_ratio = frame_start / ref_freq;
-        let v1 = (1.0 - f_ratio * f_ratio) / (1.0 + f_ratio * f_ratio) * c;
-
-        let f_ratio = frame_end / ref_freq;
-        let v2 = (1.0 - f_ratio * f_ratio) / (1.0 + f_ratio * f_ratio) * c;
-
-        let x1 = self.crpix3
-            + (v1 - self.crval3 * self.frame_multiplier) / (self.cdelt3 * self.frame_multiplier)
-            - 1.0;
-        let x2 = self.crpix3
-            + (v2 - self.crval3 * self.frame_multiplier) / (self.cdelt3 * self.frame_multiplier)
-            - 1.0;
-
-        let mut start = x1.round() as usize;
-        let mut end = x2.round() as usize;
-
-        if self.cdelt3 < 0.0 {
-            start = self.depth - 1 - start;
-            end = self.depth - 1 - end;
-        };
-
-        if end < start {
-            let tmp = start;
-            start = end;
-            end = tmp;
-        };
-
-        start = start.max(0);
-        start = start.min(self.depth - 1);
-
-        end = end.max(0);
-        end = end.min(self.depth - 1);
-
-        (start, end)
+        (1.0 - f_ratio * f_ratio) / (1.0 + f_ratio * f_ratio) * c
     }
 
-    fn get_frequency_bounds(&self, freq_start: f64, freq_end: f64) -> (usize, usize) {
-        let mut start = 0;
-        let mut end = self.depth - 1;
+    fn get_channel_bounds(&self, value_start: f64, value_end: f64) -> (usize, usize) {
+        let crval3 = self.crval3 * self.frame_multiplier;
+        let cdelt3 = self.cdelt3 * self.frame_multiplier;
+        let last = self.depth - 1;
 
-        if freq_start > 0.0 && freq_end > 0.0 {
-            let f1 = self.crval3 * self.frame_multiplier
-                + self.cdelt3 * self.frame_multiplier * (1.0 - self.crpix3);
-            let f2 = self.crval3 * self.frame_multiplier
-                + self.cdelt3 * self.frame_multiplier * ((self.depth as f64) - self.crpix3);
-
-            let band_lo = f1.min(f2);
-            let band_hi = f1.max(f2);
-
-            if self.cdelt3 > 0.0 {
-                start = ((freq_start - band_lo) / (band_hi - band_lo) * (self.depth as f64 - 1.0))
-                    .round() as usize;
-                end = ((freq_end - band_lo) / (band_hi - band_lo) * (self.depth as f64 - 1.0))
-                    .round() as usize;
-            } else {
-                start = ((band_hi - freq_start) / (band_hi - band_lo) * (self.depth as f64 - 1.0))
-                    .round() as usize;
-                end = ((band_hi - freq_end) / (band_hi - band_lo) * (self.depth as f64 - 1.0))
-                    .round() as usize;
-            };
-
-            if end < start {
-                let tmp = start;
-                start = end;
-                end = tmp;
-            };
-
-            start = start.max(0);
-            start = start.min(self.depth - 1);
-
-            end = end.max(0);
-            end = end.min(self.depth - 1);
+        //the sign of cdelt3 takes care of descending axes;
+        //a float to integer cast saturates: values below the range (and NaN) become 0
+        let channel = |value: f64| {
+            let index = self.crpix3 + (value - crval3) / cdelt3 - 1.0;
+            (index.round() as usize).min(last)
         };
 
-        (start, end)
-    }
+        let a = channel(value_start);
+        let b = channel(value_end);
 
-    fn get_velocity_bounds(&self, vel_start: f64, vel_end: f64) -> (usize, usize) {
-        let mut start;
-        let mut end;
-
-        let v1 = self.crval3 * self.frame_multiplier
-            + self.cdelt3 * self.frame_multiplier * (1.0 - self.crpix3);
-        let v2 = self.crval3 * self.frame_multiplier
-            + self.cdelt3 * self.frame_multiplier * ((self.depth as f64) - self.crpix3);
-
-        let band_lo = v1.min(v2);
-        let band_hi = v1.max(v2);
-
-        if self.cdelt3 > 0.0 {
-            start = ((vel_start - band_lo) / (band_hi - band_lo) * (self.depth as f64 - 1.0))
-                .round() as usize;
-            end = ((vel_end - band_lo) / (band_hi - band_lo) * (self.depth as f64 - 1.0)).round()
-                as usize;
-        } else {
-            start = ((band_hi - vel_start) / (band_hi - band_lo) * (self.depth as f64 - 1.0))
-                .round() as usize;
-            end = ((band_hi - vel_end) / (band_hi - band_lo) * (self.depth as f64 - 1.0)).round()
-                as usize;
-        };
-
-        if end < start {
-            let tmp = start;
-            start = end;
-            end = tmp;
-        };
-
-        start = start.max(0);
-        start = start.min(self.depth - 1);
-
-        end = end.max(0);
-        end = end.min(self.depth - 1);
-
-        (start, end)
+        (a.min(b), a.max(b))
     }
 
     pub fn get_frequency_range(&self) -> (f64, f64) {
@@ -7876,7 +7841,7 @@ impl FITS {
         frame_start: f64,
         frame_end: f64,
         ref_freq: f64,
-    ) -> Option<mpsc::Receiver<Vec<u8>>> {
+    ) -> Option<tokio::sync::mpsc::Receiver<Vec<u8>>> {
         //spatial range checks
         let x1 = num::clamp(x1, 0, self.width as i32 - 1);
         let y1 = num::clamp(y1, 0, self.height as i32 - 1);
@@ -7895,8 +7860,7 @@ impl FITS {
             }
         };
 
-        let (stream_tx, stream_rx): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) =
-            mpsc::channel();
+        let (stream_tx, stream_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(STREAM_QUEUE_LENGTH);
 
         let partial_width = (x2 - x1).abs() as usize;
         let partial_height = (y2 - y1).abs() as usize;
@@ -7952,6 +7916,7 @@ impl FITS {
             return None;
         }
 
+        let mut header: Vec<u8> = Vec::new();
         let mut header_end: bool = false;
 
         while !header_end {
@@ -7971,14 +7936,8 @@ impl FITS {
 
                     partial_size += chunk.len();
 
-                    let stream = stream_tx.clone();
-                    match stream.send(chunk.to_vec()) {
-                        Ok(()) => {}
-                        Err(err) => {
-                            println!("CRITICAL ERROR sending partial_fits: {}", err);
-                            return None;
-                        }
-                    }
+                    //the sending thread has not been started yet
+                    header.extend_from_slice(&chunk);
                 }
                 Err(err) => {
                     println!("CRITICAL ERROR reading FITS header: {}", err);
@@ -7990,7 +7949,8 @@ impl FITS {
         let frame_size = self.width * self.height * ((self.bitpix.abs() / 8) as usize);
         let header_size = self.header.len();
 
-        let (tx, rx) = mpsc::channel();
+        //at most one cube frame waits here: single frames can take up gigabytes
+        let (tx, rx) = mpsc::sync_channel(1);
 
         thread::spawn(move || {
             for frame in start..end + 1 {
@@ -8030,6 +7990,9 @@ impl FITS {
         thread::spawn(move || {
             let mut frame: usize = 0;
 
+            //consecutive rows are sent together in larger chunks
+            let mut buffer = header;
+
             for data in rx {
                 frame = frame + 1;
 
@@ -8044,14 +8007,22 @@ impl FITS {
                     let slice = &data[src_offset..src_offset + partial_row_size];
                     partial_size += slice.len();
 
-                    let stream = stream_tx.clone();
-                    match stream.send(slice.to_vec()) {
-                        Ok(()) => {}
-                        Err(err) => {
-                            println!("CRITICAL ERROR sending partial_fits: {}", err);
+                    buffer.extend_from_slice(slice);
+
+                    if buffer.len() >= STREAM_CHUNK_LENGTH {
+                        //blocks when the client is slow, fails when it has disconnected
+                        if let Err(err) = stream_tx.blocking_send(mem::take(&mut buffer)) {
+                            println!("partial_fits download aborted: {}", err);
                             return;
                         }
                     }
+                }
+            }
+
+            if !buffer.is_empty() {
+                if let Err(err) = stream_tx.blocking_send(buffer) {
+                    println!("partial_fits download aborted: {}", err);
+                    return;
                 }
             }
 
@@ -8072,16 +8043,11 @@ impl FITS {
 
             //pad the FITS cut-out to the nearest FITS_CHUNK_LENGTH
             if padding > 0 {
-                let slice = &vec![0; padding];
-                partial_size += slice.len();
+                partial_size += padding;
 
-                let stream = stream_tx.clone();
-                match stream.send(slice.to_vec()) {
-                    Ok(()) => {}
-                    Err(err) => {
-                        println!("CRITICAL ERROR sending partial_fits: {}", err);
-                        return;
-                    }
+                if let Err(err) = stream_tx.blocking_send(vec![0; padding]) {
+                    println!("partial_fits download aborted: {}", err);
+                    return;
                 }
 
                 println!(
@@ -8094,9 +8060,8 @@ impl FITS {
         Some(stream_rx)
     }
 
-    pub fn get_full_stream(&self) -> Option<mpsc::Receiver<Vec<u8>>> {
-        let (stream_tx, stream_rx): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) =
-            mpsc::channel();
+    pub fn get_full_stream(&self) -> Option<tokio::sync::mpsc::Receiver<Vec<u8>>> {
+        let (stream_tx, stream_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(STREAM_QUEUE_LENGTH);
 
         //open the original FITS file
         let filename = format!("{}/{}.fits", FITSCACHE, self.dataset_id.replace("/", "_"));
@@ -8119,10 +8084,8 @@ impl FITS {
 
         // read the whole file in chunks
         thread::spawn(move || {
-            let stream = stream_tx.clone();
-
             // make a 256KB buffer
-            let mut buffer = [0; 262144];
+            let mut buffer = vec![0; STREAM_CHUNK_LENGTH];
 
             loop {
                 let bytes_read = match f.read(&mut buffer) {
@@ -8133,12 +8096,10 @@ impl FITS {
                 };
 
                 let slice = &buffer[0..bytes_read];
-                match stream.send(slice.to_vec()) {
-                    Ok(()) => {}
-                    Err(err) => {
-                        println!("CRITICAL ERROR STREAMING FULL FITS: {}", err);
-                        return;
-                    }
+                //blocks when the client is slow, fails when it has disconnected
+                if let Err(err) = stream_tx.blocking_send(slice.to_vec()) {
+                    println!("full FITS download aborted: {}", err);
+                    return;
                 }
             }
         });
@@ -8913,6 +8874,53 @@ impl Drop for FITS {
             }
         }
     }
+}
+
+/// the size of a single I420 colour plane [bytes]: half the image height, rounded up
+pub fn chroma_plane_size(img: &vpx_image) -> usize {
+    (img.stride[1] as usize) * (img.d_h as usize).div_ceil(2)
+}
+
+#[cfg(test)]
+mod vpx_tests {
+    use super::*;
+
+    #[test]
+    fn chroma_plane_matches_libvpx() {
+        for (w, h) in [(640, 480), (480, 640), (100, 1000), (1000, 100), (33, 77), (77, 33)] {
+            let mut raw = vpx_image::default();
+            let ret = unsafe { vpx_img_alloc(&mut raw, vpx_img_fmt::VPX_IMG_FMT_I420, w, h, 1) };
+            assert!(!ret.is_null());
+
+            //libvpx stores the planes one after another
+            let size = (raw.planes[2] as usize).abs_diff(raw.planes[1] as usize);
+            assert_eq!(chroma_plane_size(&raw), size, "{}x{}", w, h);
+
+            unsafe { vpx_img_free(&mut raw) };
+        }
+    }
+}
+
+/// Fills the whole buffer or fails: a single read may legitimately return less
+/// (Linux transfers at most 2GB at once, larger requests fail on macOS).
+fn read_fully_at<R: ReadAt>(f: &R, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+    let mut max_size: usize = 1 << 30;
+    let mut done: usize = 0;
+
+    while done < dst.len() {
+        let end = dst.len().min(done + max_size);
+
+        match f.read_at(offset + done as u64, &mut dst[done..end]) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(size) => done += size,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            //some filesystems reject large requests: try again in 256KB chunks
+            Err(_) if max_size > 256 * 1024 => max_size = 256 * 1024,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(())
 }
 
 fn is_gzip_compressed(f: &mut File) -> bool {
@@ -13143,5 +13151,126 @@ mod lz4_tests {
                 mask
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod dimension_tests {
+    use super::FITS;
+
+    fn valid(width: usize, height: usize, depth: usize, bitpix: i32) -> bool {
+        let empty = String::new();
+        let mut fits = FITS::new(&empty, &empty, &empty);
+        fits.width = width;
+        fits.height = height;
+        fits.depth = depth;
+        fits.bitpix = bitpix;
+        fits.has_valid_dimensions()
+    }
+
+    #[test]
+    fn accepts_real_datasets() {
+        assert!(valid(1536, 1536, 1918, -32));
+        assert!(valid(40000, 40000, 1, 16));
+    }
+
+    #[test]
+    fn rejects_overflowing_or_unsupported_dimensions() {
+        // width * height wraps around to 4096
+        assert!(!valid(24181, 1679820125317746688, 4, -32));
+        assert!(!valid(1 << 16, 1 << 16, 1, 8));
+        assert!(!valid(1024, 1024, usize::MAX, 8));
+        assert!(!valid(0, 10, 1, 8));
+        assert!(!valid(10, 10, 0, 8));
+        assert!(!valid(10, 10, 1, 0));
+        assert!(!valid(10, 10, 1, i32::MIN));
+    }
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::{FITS, read_fully_at};
+
+    const DEPTH: usize = 50;
+    const F0: f64 = 115.271202e9;
+
+    fn cube(velocity: bool, frequency: bool, crval3: f64, cdelt3: f64, crpix3: f64) -> FITS {
+        let empty = String::new();
+        let mut fits = FITS::new(&empty, &empty, &empty);
+        fits.depth = DEPTH;
+        fits.has_velocity = velocity;
+        fits.has_frequency = frequency;
+        fits.crval3 = crval3;
+        fits.cdelt3 = cdelt3;
+        fits.crpix3 = crpix3;
+        fits
+    }
+
+    fn check(fits: &FITS, ref_freq: f64, to_request: impl Fn(f64) -> f64) {
+        let world = |i: usize| fits.crval3 + fits.cdelt3 * (i as f64 + 1.0 - fits.crpix3);
+
+        for i in 0..DEPTH {
+            let x = to_request(world(i));
+            assert_eq!(fits.get_spectrum_range(x, x, ref_freq), Some((i, i)));
+        }
+
+        //the whole range in both directions, and beyond it
+        let (a, b) = (world(0), world(DEPTH - 1));
+        let margin = (b - a) / 2.0;
+        for (x, y) in [(a, b), (b, a), (a - margin, b + margin)] {
+            assert_eq!(
+                fits.get_spectrum_range(to_request(x), to_request(y), ref_freq),
+                Some((0, DEPTH - 1))
+            );
+        }
+    }
+
+    #[test]
+    fn finds_every_channel() {
+        let vel2freq = |v: f64| {
+            let beta = v / 299792458.0;
+            F0 * ((1.0 - beta) / (1.0 + beta)).sqrt()
+        };
+
+        for sign in [1.0, -1.0] {
+            for crpix3 in [1.0, 25.0] {
+                let velocity = cube(true, true, -9675.0, sign * 650.0, crpix3);
+                check(&velocity, F0, vel2freq);
+                check(&velocity, 0.0, |v| v); //composite
+
+                let frequency = cube(false, true, 115.2e9, sign * 1.0e6, crpix3);
+                check(&frequency, F0, |f| f);
+                check(&frequency, 0.0, |f| f); //composite
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_axis_uses_channel_numbers() {
+        let fits = cube(false, false, 0.0, 1.0, 0.0); //the defaults
+        check(&fits, 0.0, |x| x);
+        assert_eq!(fits.get_spectrum_range(0.0, 0.0, 0.0), Some((0, 0)));
+        assert_eq!(fits.get_spectrum_range(1.0, 3.0, 0.0), Some((0, 2)));
+    }
+
+    #[test]
+    fn reads_everything_or_fails() {
+        //returns a few bytes at a time and rejects large requests
+        struct Slow(Vec<u8>);
+        impl positioned_io::ReadAt for Slow {
+            fn read_at(&self, pos: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                if buf.len() > 256 * 1024 {
+                    return Err(std::io::ErrorKind::InvalidInput.into());
+                }
+                let len = buf.len().min(1000);
+                self.0.as_slice().read_at(pos, &mut buf[..len])
+            }
+        }
+
+        let src = Slow((0..600_000).map(|i| (i % 251) as u8).collect());
+        let mut dst = vec![0; 500_000];
+        read_fully_at(&src, 100_000, &mut dst).unwrap();
+        assert!(dst == src.0[100_000..]);
+        assert!(read_fully_at(&src, 100_001, &mut dst).is_err());
     }
 }

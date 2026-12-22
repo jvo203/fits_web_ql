@@ -2,6 +2,13 @@ function goto_url(url) {
 	window.location.href = url;
 }
 
+//file names are untrusted: escape them before building HTML strings
+function escape_html(text) {
+	const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' };
+
+	return String(text).replace(/[&<>"']/g, (c) => entities[c]);
+}
+
 function localStorage_read_lastdir(key) {
 	if (localStorage.getItem(key) === null)
 		return "";
@@ -35,12 +42,12 @@ function show_directory_contents(response) {
 		if (dirs[i] != "")
 			dir += "/" + dirs[i];
 
-		var cmd = "fetch_directory(\"" + dir + "\")";
+		let target = (dir == "") ? "/" : dir;
 
 		$("#breadcrumb").append($("<li></li>")
 			.attr("class", "breadcrumb-item")
 			.append($("<a></a>")
-				.attr("onclick", cmd)
+				.on("click", function () { fetch_directory(target); })
 				.css("cursor", "pointer")
 				.text(dirs[i])));
 	}
@@ -74,29 +81,24 @@ function show_directory_contents(response) {
 		if (dir == "")
 			dir = "/";
 
-		var cmd = "fetch_directory(\"" + dir + "\")";
+		let target = dir;
 
 		$("#tbody").append($("<tr></tr>")
 			.css("cursor", "pointer")
-			.attr("onclick", cmd)
+			.on("click", function () { fetch_directory(target); })
 			.html("<td><span class=\"glyphicon glyphicon-level-up\"></span>&nbsp;&nbsp;" + ".." + "</td><td></td><td></td>"));
 	}
 
 	//list directories first
 	for (let i = 0; i < filelist.length; i++) {
 		if (filelist[i].type == "dir") {
-			var cmd;
-
-			if (loc == "/")
-				cmd = "fetch_directory('" + loc + filelist[i].name.replace(/'/g, "\\'") + "')";
-			else
-				cmd = "fetch_directory('" + loc + '/' + filelist[i].name.replace(/'/g, "\\'") + "')";
+			let target = (loc == "/") ? loc + filelist[i].name : loc + '/' + filelist[i].name;
 
 			//class=\"text-right\"
 			$("#tbody").append($("<tr></tr>")
 				.css("cursor", "pointer")
-				.attr("onclick", cmd)
-				.html("<td><span class=\"glyphicon glyphicon-folder-open\"></span>&nbsp;&nbsp;" + filelist[i].name + "</td><td></td><td>" + filelist[i].last_modified + "</td>"));
+				.on("click", function () { fetch_directory(target); })
+				.html("<td><span class=\"glyphicon glyphicon-folder-open\"></span>&nbsp;&nbsp;" + escape_html(filelist[i].name) + "</td><td></td><td>" + filelist[i].last_modified + "</td>"));
 		}
 	}
 
@@ -155,7 +157,7 @@ function show_directory_contents(response) {
 			//single-file URL
 			//var url = "/fitswebql/FITSWebQL.html?dir=" + encodeURIComponent(path) + "&ext=" + encodeURIComponent(ext) + "&filename=" + encodeURIComponent(name) ;
 
-			var tmp = "goto_url('" + url.replace(/'/g, "\\'") + "')";
+			let target = url;
 			//var cmd = "find_group('" + filelist[i].name.replace(/'/g, "\\'") + "')" ;	    	    
 
 			//style=\"color: inherit\"
@@ -163,10 +165,10 @@ function show_directory_contents(response) {
 				.css("cursor", "pointer")
 				//.css("color", "black")
 				//.attr("class", "danger")
-				.attr("onclick", tmp)
+				.on("click", function () { goto_url(target); })
 				//.attr("onmouseenter", cmd)
 				.attr('title', group_str)
-				.html("<td><p href=\"" + url + "\"><span class=\"glyphicon glyphicon-open-file\"></span>&nbsp;&nbsp;" + filelist[i].name + "</p></td><td>" + numeral(filelist[i].size).format('0.0 ib') + "</td><td>" + filelist[i].last_modified + "</td>"));
+				.html("<td><p href=\"" + escape_html(url) + "\"><span class=\"glyphicon glyphicon-open-file\"></span>&nbsp;&nbsp;" + escape_html(filelist[i].name) + "</p></td><td>" + numeral(filelist[i].size).format('0.0 ib') + "</td><td>" + filelist[i].last_modified + "</td>"));
 		}
 	}
 

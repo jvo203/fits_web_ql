@@ -1,5 +1,18 @@
 function get_js_version() {
-    return "JS2026-12-17.0";
+    return "JS2026-12-22.3";
+}
+
+// local files have a unique "~<hash>" suffix in their dataset id
+function dataset_name(id) {
+    return String(id).replace(/~[0-9a-f]{16}$/, '');
+}
+
+// FITS headers and dataset names are untrusted: escape them before building HTML strings
+// (named entities only: plain2chem() looks for isotopes such as "39K")
+function escape_html(text) {
+    const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' };
+
+    return String(text).replace(/[&<>"']/g, (c) => entities[c]);
 }
 
 const wasm_supported = (() => {
@@ -2116,9 +2129,9 @@ function open_websocket_connection(_datasetId, index) {
                             var filename;
 
                             if (va_count == 1) {
-                                filename = datasetId + ".csv";
+                                filename = dataset_name(datasetId) + ".csv";
                             } else {
-                                filename = datasetId[index - 1] + ".csv";
+                                filename = dataset_name(datasetId[index - 1]) + ".csv";
                             };
 
                             saveAs(blob, filename.replace('/', '_'));
@@ -6062,7 +6075,7 @@ function display_histogram(index) {
                     .attr("data-toggle", "tab")
                     .attr("href", "#image" + index)
                     .style("font-weight", "bold")
-                    .html(datasetId[index - 1]);
+                    .text(dataset_name(datasetId[index - 1]));
             }
 
             var div = imageDropdown.append("li")
@@ -6224,7 +6237,7 @@ function display_histogram(index) {
             imageTag.innerHTML = plain2chem(line, true);
 
         if (filter != "")
-            imageTag.innerHTML = filter;
+            imageTag.textContent = filter;
     }
 
     redraw_histogram(index);
@@ -6236,18 +6249,18 @@ function Einstein_velocity_addition(v1, v2) {
     return (v1 + v2) / (1 + v1 * v2 / (c * c));
 }
 
+// the source velocity [km/s] or redshift z entered by the user
+// (the input box only exists for datasets with frequency information)
+function get_source_velocity() {
+    const input = document.getElementById('velocityInput');
+
+    return (input != null) ? input.valueAsNumber : USER_DELTAV;
+}
+
 function Einstein_relative_velocity(f, f0) {
     var c = 299792.458;//speed of light [km/s]
 
-    var deltaV = 0.0;
-
-    try {
-        deltaV = document.getElementById('velocityInput').valueAsNumber;//[km/s]
-    }
-    catch (e) {
-        console.log(e);
-        console.log("USER_DELTAV = ", USER_DELTAV);
-    }
+    var deltaV = get_source_velocity();//[km/s] or redshift z
 
     //convert redshift z to V
     var value = sessionStorage.getItem("redshift");
@@ -6267,7 +6280,7 @@ function Einstein_relative_velocity(f, f0) {
 function relativistic_rest_frequency(f) {
     var c = 299792.458;//speed of light [km/s]
 
-    var v = document.getElementById('velocityInput').valueAsNumber;//[km/s]
+    var v = get_source_velocity();//[km/s] or redshift z
 
     var beta = v / c;
 
@@ -6490,10 +6503,18 @@ function dragmove() {
         d3.select("#jvoText").text(Math.round(frequency));
 
     if (has_frequency_info) {
-        var relvel = Einstein_relative_velocity(frequency, RESTFRQ);
-
-        d3.select("#jvoText").text((frequency / 1.0e9).toPrecision(7) + " " + 'GHz' + ", " + relvel.toFixed(getVelocityPrecision()) + " km/s");
+        d3.select("#jvoText").text(get_frequency_label(frequency));
     }
+}
+
+function get_frequency_label(freq) {
+    let label = (freq / 1.0e9).toPrecision(7) + " GHz";
+
+    //there is no velocity without a rest frequency (i.e. in the multiple-view mode)
+    if (RESTFRQ > 0.0)
+        label += ", " + Einstein_relative_velocity(freq, RESTFRQ).toFixed(getVelocityPrecision()) + " km/s";
+
+    return label;
 }
 
 function decimalPlaces(num) {
@@ -6562,8 +6583,11 @@ function getMinMaxVel(fitsData) {
     var vMax = null;
 
     if (has_frequency_info) {
-        vMin = Einstein_relative_velocity(data_band_lo, RESTFRQ);
-        vMax = Einstein_relative_velocity(data_band_hi, RESTFRQ);
+        //no velocity axis without a rest frequency
+        if (RESTFRQ > 0.0) {
+            vMin = Einstein_relative_velocity(data_band_lo, RESTFRQ);
+            vMax = Einstein_relative_velocity(data_band_hi, RESTFRQ);
+        }
 
         console.log("setup_axes:", "vMin = ", vMin, "vMax = ", vMax);
     }
@@ -6619,15 +6643,7 @@ function setup_csv_export() {
 
         var c = 299792.458;//speed of light [km/s]
 
-        var deltaV = 0.0;
-
-        try {
-            deltaV = document.getElementById('velocityInput').valueAsNumber;//[km/s]
-        }
-        catch (e) {
-            console.log(e);
-            console.log("USER_DELTAV = ", USER_DELTAV);
-        }
+        var deltaV = get_source_velocity();//[km/s] or redshift z
 
         //convert redshift z to V
         var value = sessionStorage.getItem("redshift");
@@ -6842,7 +6858,7 @@ function setup_axes() {
 
         try {
             if (!checkbox.checked)
-                strXLabel = '<I>F<SUB>' + fitsData.SPECSYS.trim() + '</SUB></I> [GHz]';
+                strXLabel = '<I>F<SUB>' + escape_html(fitsData.SPECSYS.trim()) + '</SUB></I> [GHz]';
             else
                 strXLabel = '<I>F<SUB>REST</SUB></I> [GHz]';
         }
@@ -6969,7 +6985,7 @@ function setup_axes() {
         var strZLabel = "";
 
         if (fitsData.SPECSYS.trim() != "")
-            strZLabel = "<I>V<SUB>" + fitsData.SPECSYS.trim() + "</SUB></I> [km/s]";
+            strZLabel = "<I>V<SUB>" + escape_html(fitsData.SPECSYS.trim()) + "</SUB></I> [km/s]";
         else
             strZLabel = "<I>V<SUB>" + 'LSRK' + "</SUB></I> [km/s]";
 
@@ -7483,13 +7499,11 @@ function x_axis_move(offset) {
 
     console.log("RESTFRQ:", RESTFRQ, "freq:", freq);
 
-    var relvel = Einstein_relative_velocity(freq, RESTFRQ);
-
     if (optical_view)
         d3.select("#jvoText").text(Math.round(freq));
 
     if (has_frequency_info)
-        d3.select("#jvoText").text((freq / 1.0e9).toPrecision(7) + " " + 'GHz' + ", " + relvel.toFixed(getVelocityPrecision()) + " km/s");
+        d3.select("#jvoText").text(get_frequency_label(freq));
 
     var modal = document.getElementById('molecularlist');
 
@@ -7626,7 +7640,7 @@ function get_line_frequency() {
 
     var checkbox = document.getElementById('restcheckbox');
 
-    if (checkbox.checked)
+    if (checkbox != null && checkbox.checked)
         freq = relativistic_rest_frequency(freq);
 
     return freq;
@@ -8172,7 +8186,7 @@ function chemical_isotopes(line, baseline) {
 }
 
 function plain2chem(line, baseline) {
-    return chemical_isotopes(line, baseline);
+    return chemical_isotopes(escape_html(line), baseline);
 }
 
 function add_line_label(index) {
@@ -8189,7 +8203,7 @@ function add_line_label(index) {
 
     if (line == "")
         //line = "line #" + index ;
-        line = datasetId[index - 1];
+        line = dataset_name(datasetId[index - 1]);
 
     console.log("SPECTRAL LINE:", line, "FILTER:", filter);
 
@@ -8198,7 +8212,7 @@ function add_line_label(index) {
     if (filter == "")
         label = plain2chem(line, false);
     else
-        label = filter;
+        label = escape_html(filter);
 
     if (imageContainer[index - 1] == null)
         return;
@@ -8286,7 +8300,7 @@ function display_composite_legend() {
             //strSelect += '<br><hr width="66%">' ;
             strSelect += '<br><br>';
 
-        strLegend += '<div><div id="DIV' + line + '" style="width:5em;height:1em;display:inline-block"><img id="IMG' + line + '" src="" alt="linedash" width="100%" height="100%"></div><span style="font-size:100%; font-family:Inconsolata; color:' + colours[index] + ';">&nbsp;■&nbsp;</span><span style="font-size:100%; font-family:Helvetica; font-weight:bold; nocolor:' + colours[index] + ';">' + plain2chem(line, false) + '</span>&nbsp;' + strSelect + '</div>';
+        strLegend += '<div><div id="DIV' + escape_html(line) + '" style="width:5em;height:1em;display:inline-block"><img id="IMG' + escape_html(line) + '" src="" alt="linedash" width="100%" height="100%"></div><span style="font-size:100%; font-family:Inconsolata; color:' + colours[index] + ';">&nbsp;■&nbsp;</span><span style="font-size:100%; font-family:Helvetica; font-weight:bold; nocolor:' + colours[index] + ';">' + plain2chem(line, false) + '</span>&nbsp;' + strSelect + '</div>';
     }
 
     strLegend += '</div>';
@@ -9524,7 +9538,7 @@ function display_molecules() {
 
     var checkbox = document.getElementById('restcheckbox');
 
-    if (checkbox.checked) {
+    if (checkbox != null && checkbox.checked) {
         band_lo = relativistic_rest_frequency(band_lo);
         band_hi = relativistic_rest_frequency(band_hi);
     };
@@ -9719,6 +9733,11 @@ function fetch_image(datasetId, index, add_timestamp) {
         if (xmlhttp.readyState == 4 && xmlhttp.status == 415) {
             hide_hourglass();
             show_unsupported_media_type();
+        }
+
+        if (xmlhttp.readyState == 4 && xmlhttp.status == 422) {
+            hide_hourglass();
+            show_incomplete_data();
         }
 
         if (xmlhttp.readyState == 4 && xmlhttp.status == 500) {
@@ -10492,15 +10511,7 @@ function imageTimeout() {
 
                 var c = 299792.458;//speed of light [km/s]
 
-                var deltaV = 0.0;
-
-                try {
-                    deltaV = document.getElementById('velocityInput').valueAsNumber;//[km/s]
-                }
-                catch (e) {
-                    console.log(e);
-                    console.log("USER_DELTAV = ", USER_DELTAV);
-                }
+                var deltaV = get_source_velocity();//[km/s] or redshift z
 
                 //convert redshift z to V
                 var value = sessionStorage.getItem("redshift");
@@ -11611,6 +11622,28 @@ function show_unsupported_media_type() {
         .text("FITSWEBQL SUPPORTS ONLY FITS DATA");
 }
 
+function show_incomplete_data() {
+    try {
+        $('#welcomeScreen').modal('hide');
+    }
+    catch (e) { };
+
+    var div = d3.select("body")
+        .append("div")
+        .attr("class", "container timeout");
+
+    var title = div.append("h1")
+        .style("margin-top", "25%")
+        .style("color", "red")
+        .attr("align", "center")
+        .text("INCOMPLETE FITS DATA");
+
+    div.append("h2")
+        .attr("align", "center")
+        //.style("color", "red")
+        .text("THE FILE IS SHORTER THAN ITS HEADER DECLARES; PLEASE COPY OR DOWNLOAD IT AGAIN");
+}
+
 function show_not_found() {
     try {
         $('#welcomeScreen').modal('hide');
@@ -12065,7 +12098,7 @@ function setup_FITS_header_page() {
                 .attr("href", "#header" + index)
                 .style("font-size", "125%")
                 .style("font-weight", "bold")
-                .html(datasetId[index - 1]);
+                .text(dataset_name(datasetId[index - 1]));
         }
 
         var div = bodyDiv.append("div")
@@ -12105,7 +12138,7 @@ function display_FITS_header(index) {
     //decompression is now handled by the browser behind the scenes
     try {
         var headerText = document.getElementById('headerText#' + index);
-        headerText.innerHTML = fitsHeader.trim().replace(/(.{80})/g, "$1<br>");
+        headerText.innerHTML = fitsHeader.trim().replace(/.{1,80}/g, (card) => escape_html(card) + (card.length == 80 ? "<br>" : ""));
 
         var headerTag = document.getElementById('headerTag#' + index);
 
@@ -12401,7 +12434,7 @@ function display_rgb_legend() {
             .attr("width", 5 * emFontSize)
             .attr("height", 3 * emFontSize)
             .append("xhtml:div")
-            .html('<p style="text-align: left">' + plain2chem(line, false) + '&nbsp;' + bunit + '</p>');
+            .html('<p style="text-align: left">' + plain2chem(line, false) + '&nbsp;' + escape_html(bunit) + '</p>');
     }
 
     if (va_count == 1) {

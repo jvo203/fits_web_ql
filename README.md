@@ -236,6 +236,14 @@ an alternative home directory (FITS data storage)
 
 cargo run --release -- --home /a/path/to/your/FITS/mount
 
+downloading FITS files from private network addresses (the "url=" parameter accepts only public http/https addresses by default)
+
+cargo run --release -- --allow-private-urls
+
+an additional host name (the local version accepts requests addressed to localhost, an IP address or the name of the computer; any other name, i.e. a DNS alias or a reverse proxy, needs to be allowed explicitly; the option can be repeated)
+
+cargo run --release -- --interface 0.0.0.0 --allow-host fits.example.org
+
 combined options
 
 cargo run --features 'cdn' --release -- --port 8000 --interface 0.0.0.0 --home /a/path/to/your/FITS/mount
