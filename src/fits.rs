@@ -1755,6 +1755,10 @@ impl FITS {
         let mut is_compressed = false;
         let mut compression_checked = false;
 
+        //only a complete file may be kept in FITSCACHE
+        let mut cache_ok = true;
+        let mut transfer_ok = true;
+
         type BzStream = BzDecompressor<Vec<u8>>;
         type GzStream = GzDecompressor<Vec<u8>>;
 
@@ -1777,6 +1781,7 @@ impl FITS {
                         Err(err) => {
                             println!("cannot append to the temporary FITS file: {}", err);
                             fits.status_code = 500;
+                            cache_ok = false;
                         }
                     };
 
@@ -2014,6 +2019,7 @@ impl FITS {
 
             if let Err(err) = transfer.perform() {
                 println!("{}: the transfer has failed: {}", id, err);
+                transfer_ok = false;
             }
         }
 
@@ -2077,10 +2083,12 @@ impl FITS {
         };
 
         if fits.filesize >= FITS_CHUNK_LENGTH as u64 {
-            if fits.status_code == 200 {
+            //the first Stokes cube may be complete even if the rest of the file is missing
+            if fits.status_code == 200 && transfer_ok && cache_ok {
                 let filename = format!("{}/{}.fits", FITSCACHE, id.replace("/", "_"));
                 let _ = std::fs::rename(tmp, filename);
             } else {
+                println!("{}: not keeping an incomplete FITS file in the cache", id);
                 let _ = std::fs::remove_file(tmp);
             }
         } else {
@@ -13272,5 +13280,107 @@ mod channel_tests {
         read_fully_at(&src, 100_000, &mut dst).unwrap();
         assert!(dst == src.0[100_000..]);
         assert!(read_fully_at(&src, 100_001, &mut dst).is_err());
+    }
+}
+
+#[cfg(test)]
+mod stokes_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    const SIDE: usize = 64;
+    const DEPTH: usize = 3;
+    const CUBE_SIZE: usize = SIDE * SIDE * DEPTH * 4;
+
+    /// Stokes I contains values below 1.0, the other three cubes are filled with 100.0
+    fn iquv() -> Vec<u8> {
+        let mut file = String::new();
+        for card in [
+            "SIMPLE  = T".to_owned(),
+            "BITPIX  = -32".to_owned(),
+            "NAXIS   = 4".to_owned(),
+            format!("NAXIS1  = {}", SIDE),
+            format!("NAXIS2  = {}", SIDE),
+            format!("NAXIS3  = {}", DEPTH),
+            "NAXIS4  = 4".to_owned(),
+            "CTYPE3  = 'FREQ'".to_owned(),
+            "END".to_owned(),
+        ] {
+            file.push_str(&format!("{:<80}", card));
+        }
+
+        let mut file = format!("{:<1$}", file, FITS_CHUNK_LENGTH).into_bytes();
+        for i in 0..CUBE_SIZE {
+            let value = if i < CUBE_SIZE / 4 {
+                (i % 100) as f32 / 100.0
+            } else {
+                100.0
+            };
+            file.extend_from_slice(&value.to_be_bytes());
+        }
+        file.resize(file.len().next_multiple_of(FITS_CHUNK_LENGTH), 0);
+        file
+    }
+
+    /// download the file, the connection is closed after <sent> bytes;
+    /// returns the maximum value, the number of channels and the size of the cached file
+    fn download(id: &str, sent: usize) -> (bool, f32, usize, Option<u64>) {
+        let file = iquv();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/iquv.fits", listener.local_addr().unwrap());
+
+        let http = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.read(&mut [0; 4096]).unwrap();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", file.len());
+            socket.write_all(head.as_bytes()).unwrap();
+            socket.write_all(&file[..sent.min(file.len())]).unwrap();
+        });
+
+        std::fs::create_dir_all(FITSCACHE).unwrap();
+        std::fs::create_dir_all(IMAGECACHE).unwrap();
+
+        let id = format!("{}-{}", id, std::process::id());
+        let cached = format!("{}/{}.fits", FITSCACHE, id);
+
+        let result = actix::System::new().block_on(async {
+            let server = server::SessionServer::default().start();
+            let fits = FITS::from_url(&id, &String::new(), &url, &server, true);
+            let size = std::fs::metadata(&cached).ok().map(|x| x.len());
+            (fits.has_data, fits.dmax, fits.data_f16.len(), size)
+        });
+
+        http.join().unwrap();
+        DATASETS.write().remove(&id);
+
+        assert!(!std::path::Path::new(&format!("{}.tmp", cached)).exists());
+
+        for path in [
+            cached,
+            format!("{}/{}.bin", FITSCACHE, id),
+            format!("{}/{}.img", IMAGECACHE, id),
+        ] {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(format!("{}/{}.zfp", FITSCACHE, id));
+
+        result
+    }
+
+    #[test]
+    fn reads_only_the_first_stokes_cube() {
+        let size = iquv().len();
+        let (has_data, dmax, channels, cached) = download("test-iquv", size);
+        assert!(has_data && dmax < 1.0);
+        assert_eq!((channels, cached), (DEPTH, Some(size as u64)));
+    }
+
+    #[test]
+    fn does_not_cache_an_interrupted_download() {
+        //the connection is lost in the middle of Stokes U
+        let sent = FITS_CHUNK_LENGTH + 2 * CUBE_SIZE + CUBE_SIZE / 2;
+        let (has_data, dmax, channels, cached) = download("test-interrupted", sent);
+        assert!(has_data && dmax < 1.0);
+        assert_eq!((channels, cached), (DEPTH, None));
     }
 }
