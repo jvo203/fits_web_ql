@@ -469,7 +469,10 @@ async fn run_session(
         user_session.dataset_id[0]
     );
 
-    let mut msg_stream = msg_stream.aggregate_continuations();
+    let mut msg_stream = msg_stream
+        .max_frame_size(WEBSOCKET_MAX_MESSAGE_SIZE)
+        .aggregate_continuations()
+        .max_continuation_size(WEBSOCKET_MAX_MESSAGE_SIZE);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<server::WsMessage>(1024);
 
     user_session.addr.do_send(server::Connect {
@@ -2904,7 +2907,7 @@ lazy_static! {
 static LOG_DIRECTORY: &'static str = "LOGS";
 
 static SERVER_STRING: &'static str = "FITSWebQL v4.5.15";
-static VERSION_STRING: &'static str = "R/SV2026-12-17.1";
+static VERSION_STRING: &'static str = "R/SV2026-12-22.0";
 static WASM_STRING: &'static str = "WASM2025-01-20.0";
 static FPZIP_STRING: &'static str = "WASM2025-01-20.0";
 
@@ -2930,6 +2933,7 @@ const SERVER_PORT: i32 = 8080;
 const SERVER_PATH: &'static str = "fitswebql";
 
 const WEBSOCKET_TIMEOUT: u64 = 60 * 60; //[s]; a websocket inactivity timeout
+const WEBSOCKET_MAX_MESSAGE_SIZE: usize = 64 * 1024; //[bytes]; clients only send short text requests
 
 //const LONG_POLL_TIMEOUT: u64 = 100;//[ms]; keep it short, long intervals will block the actix event loop
 
