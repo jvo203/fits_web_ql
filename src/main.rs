@@ -2917,8 +2917,8 @@ lazy_static! {
 #[cfg(feature = "jvo")]
 static LOG_DIRECTORY: &'static str = "LOGS";
 
-static SERVER_STRING: &'static str = "FITSWebQL v4.5.15";
-static VERSION_STRING: &'static str = "R/SV2026-12-22.5";
+static SERVER_STRING: &'static str = "FITSWebQL v4.5.16";
+static VERSION_STRING: &'static str = "R/SV2026-12-22.6";
 static WASM_STRING: &'static str = "WASM2025-01-20.0";
 static FPZIP_STRING: &'static str = "WASM2025-01-20.0";
 
@@ -4206,12 +4206,10 @@ async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
                 match fits.get_cutout_data(x1, y1, x2, y2, frame_start, frame_end, ref_freq) {
                     Some(region) => {
                         let mut header = Header::new_gnu();
-                        if let Err(err) =
-                            header.set_path(format!(
-                                "{}-subregion.fits",
-                                dataset_name(entry).replace("/", "_")
-                            ))
-                        {
+                        if let Err(err) = header.set_path(format!(
+                            "{}-subregion.fits",
+                            dataset_name(entry).replace("/", "_")
+                        )) {
                             println!("Critical Error: get_fits/tar/set_path error: {}", err);
 
                             return HttpResponse::NotFound()
@@ -4461,7 +4459,15 @@ mod sql_name_tests {
 
     #[test]
     fn rejects_injection_attempts() {
-        for name in ["", "1x", "x?host=evil.example", "alma/../x", "a b", "a.b", "é"] {
+        for name in [
+            "",
+            "1x",
+            "x?host=evil.example",
+            "alma/../x",
+            "a b",
+            "a.b",
+            "é",
+        ] {
             assert!(!is_sql_identifier(name), "{}", name);
         }
 
@@ -4686,10 +4692,7 @@ fn local_dataset_id(dir: &str, name: &str, ext: &str) -> String {
 fn dataset_name(id: &str) -> &str {
     match id.rsplit_once('~') {
         Some((name, hash))
-            if hash.len() == 16
-                && hash
-                    .bytes()
-                    .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) =>
+            if hash.len() == 16 && hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) =>
         {
             name
         }
@@ -5101,7 +5104,11 @@ fn http_fits_response(
         html.push_str(&format!("data-datasetId='{}' ", escape_html(dataset_id[0])));
     } else {
         for i in 0..dataset_id.len() {
-            html.push_str(&format!("data-datasetId{}='{}' ", i + 1, escape_html(dataset_id[i])));
+            html.push_str(&format!(
+                "data-datasetId{}='{}' ",
+                i + 1,
+                escape_html(dataset_id[i])
+            ));
         }
 
         if composite && dataset_id.len() <= 3 {
