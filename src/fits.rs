@@ -6638,11 +6638,9 @@ impl FITS {
         let dimx = (x2 - x1 + 1).abs();
         let dimy = (y2 - y1 + 1).abs();
 
-        let cx = 1 + (x1 + x2) >> 1;
-        let cy = 1 + (y1 + y2) >> 1;
-
-        let rx = (x2 - x1).abs() >> 1;
-        let ry = (y2 - y1).abs() >> 1;
+        // the region centre (1-based FITS pixels)
+        let cx = 1 + ((x1 + x2) >> 1);
+        let cy = 1 + ((y1 + y2) >> 1);
 
         let (start, end) = match self.get_spectrum_range(frame_start, frame_end, ref_freq) {
             Some(frame) => frame,
@@ -6652,12 +6650,19 @@ impl FITS {
             }
         };
 
-        let (lng_value, lat_value) = self.pix_to_world(cx, cy);
-        let (ra1, dec1) = self.pix_to_world(cx - rx, cy - ry);
-        let (ra2, dec2) = self.pix_to_world(cx + rx, cy + ry);
+        let (fx, fy) = (cx as f64, cy as f64);
+        let (rx, ry) = (dimx as f64 / 2.0, dimy as f64 / 2.0);
 
-        let beam_width = (ra2 - ra1).abs(); // [deg]
-        let beam_height = (dec2 - dec1).abs(); // [deg]
+        let (lng_value, lat_value) = self.pix_to_world(fx, fy);
+
+        let beam_width = FITS::angular_distance(
+            self.pix_to_world(fx - rx, fy),
+            self.pix_to_world(fx + rx, fy),
+        ); // [deg]
+        let beam_height = FITS::angular_distance(
+            self.pix_to_world(fx, fy - ry),
+            self.pix_to_world(fx, fy + ry),
+        ); // [deg]
 
         println!(
             "first channel: {}, last channel: {}, ra {} [deg], dec {} [deg], beam width [deg]: {}, beam height [deg]: {}",
@@ -7476,26 +7481,73 @@ impl FITS {
         return (f64::NAN, f64::NAN);
     }
 
-    fn pix_to_world(&self, x: i32, y: i32) -> (f64, f64) {
-        let ra = if self.ctype1.contains("RA")
-            || self.ctype1.contains("GLON")
-            || self.ctype1.contains("ELON")
-        {
-            self.crval1 + (x as f64 - self.crpix1) * self.cdelt1 // [deg]
-        } else {
-            f64::NAN
+    /// Converts (1-based) FITS pixel coordinates into longitude / latitude [deg].
+    /// The same projections are handled by pix2sky() in fitswebql.js
+    fn pix_to_world(&self, x: f64, y: f64) -> (f64, f64) {
+        let has_lng = ["RA", "GLON", "ELON"].iter().any(|s| self.ctype1.contains(s));
+        let has_lat = ["DEC", "GLAT", "ELAT"].iter().any(|s| self.ctype2.contains(s));
+
+        let dx = x - self.crpix1;
+        let dy = y - self.crpix2;
+
+        // the CD matrix takes precedence over CDELT
+        let zero_nan = |v: f64| if v.is_nan() { 0.0 } else { v };
+        let mut cd = [self.cd1_1, self.cd1_2, self.cd2_1, self.cd2_2].map(zero_nan);
+
+        if cd[0] * cd[3] - cd[1] * cd[2] == 0.0 {
+            cd = [self.cdelt1, 0.0, 0.0, self.cdelt2];
+        }
+
+        // the projection plane coordinates
+        let xi = (cd[0] * dx + cd[1] * dy).to_radians();
+        let eta = (cd[2] * dx + cd[3] * dy).to_radians();
+
+        let lng0 = self.crval1.to_radians();
+        let lat0 = self.crval2.to_radians();
+
+        let mut lng = lng0 + xi;
+        let mut lat = lat0 + eta;
+
+        let r = xi.hypot(eta);
+
+        // the angular distance from the reference point
+        let c = match self.ctype1.get(5..8).unwrap_or("") {
+            "SIN" | "NCP" => Some(r.asin()),
+            "ARC" => Some(r),
+            "STG" => Some(2.0 * (r / 2.0).atan()),
+            "ZEA" => Some(2.0 * (r / 2.0).asin()),
+            // the distortions are ignored
+            "TAN" | "TPV" | "TNX" | "ZPN" => Some(r.atan()),
+            "SFL" | "GLS" => {
+                lng = lng0 + xi / lat.cos();
+                None
+            }
+            _ => None, // linear
         };
 
-        let dec = if self.ctype2.contains("DEC")
-            || self.ctype2.contains("GLAT")
-            || self.ctype2.contains("ELAT")
-        {
-            self.crval2 + (y as f64 - self.crpix2) * self.cdelt2 // [deg]
-        } else {
-            f64::NAN
-        };
+        if let (Some(c), true) = (c, r != 0.0) {
+            let u = xi / r * c.sin();
+            let v = eta / r * c.sin();
+            let w = c.cos();
 
-        return (ra, dec);
+            lng = lng0 + u.atan2(w * lat0.cos() - v * lat0.sin());
+            lat = (w * lat0.sin() + v * lat0.cos()).clamp(-1.0, 1.0).asin();
+        }
+
+        (
+            if has_lng { lng.to_degrees().rem_euclid(360.0) } else { f64::NAN },
+            if has_lat { lat.to_degrees() } else { f64::NAN },
+        )
+    }
+
+    /// The angular distance between two (longitude, latitude) positions [deg]
+    fn angular_distance(a: (f64, f64), b: (f64, f64)) -> f64 {
+        let dlng = (b.0 - a.0).to_radians() / 2.0;
+        let dlat = (b.1 - a.1).to_radians() / 2.0;
+        let h = dlat.sin().powi(2)
+            + a.1.to_radians().cos() * b.1.to_radians().cos() * dlng.sin().powi(2);
+
+        2.0 * h.sqrt().min(1.0).asin().to_degrees()
     }
 
     /// Converts a range on the spectral axis into (first, last) 0-based channels.
@@ -13158,6 +13210,47 @@ mod lz4_tests {
                 lz4_flex::block::decompress(&compressed, mask.len()).unwrap(),
                 mask
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod wcs_tests {
+    use super::FITS;
+
+    #[test]
+    fn matches_astropy() {
+        // CTYPE1, CTYPE2, CRVAL, CDELT2 (= -CDELT1), CD matrix, FITS pixel, astropy lng / lat
+        #[rustfmt::skip]
+        let cases = [
+            ("RA---SIN", "DEC--SIN", [0.001, -42.32], 0.0005555555555555556, [f64::NAN, f64::NAN, f64::NAN, f64::NAN], [1.0, 1.0], [0.053316435, -42.436099322]),
+            ("RA---SIN", "DEC--SIN", [0.001, -42.32], 0.0005555555555555556, [f64::NAN, f64::NAN, f64::NAN, f64::NAN], [400.0, 300.0], [359.753622348, -42.269733933]),
+            ("RA---SIN", "DEC--SIN", [0.001, -42.32], f64::NAN, [0.0005471154183401155, 9.647120981496127e-05, 9.647120981496127e-05, -0.0005471154183401155], [400.0, 300.0], [0.256626371, -42.337169328]),
+            ("RA---SIN", "DEC--SIN", [0.001, -42.32], f64::NAN, [0.0005471154183401155, 9.647120981496127e-05, 9.647120981496127e-05, -0.0005471154183401155], [70.5, 210.0], [0.001000000, -42.320000000]),
+            ("RA---SIN", "DEC--SIN", [83.600, -86.63], 0.0005555555555555556, [f64::NAN, f64::NAN, f64::NAN, f64::NAN], [400.0, 300.0], [80.534334088, -86.575110012]),
+            ("RA---SIN", "DEC--SIN", [180.000, 0.00], 0.0005555555555555556, [f64::NAN, f64::NAN, f64::NAN, f64::NAN], [1.0, 1.0], [180.038611193, -0.116111191]),
+            ("RA---TAN", "DEC--TAN", [350.900, 58.80], 0.0005555555555555556, [f64::NAN, f64::NAN, f64::NAN, f64::NAN], [1.0, 1.0], [350.974286321, 58.683867664]),
+            ("RA---ARC", "DEC--ARC", [0.001, -42.32], f64::NAN, [-0.0005555555555555556, 0.0, 0.0, 0.0005555555555555556], [1.0, 1.0], [0.053316395, -42.436099234]),
+            ("RA---STG", "DEC--STG", [0.001, -42.32], f64::NAN, [-0.0005555555555555556, 0.0, 0.0, 0.0005555555555555556], [400.0, 300.0], [359.753623026, -42.269734071]),
+            ("RA---ZEA", "DEC--ZEA", [0.001, -42.32], f64::NAN, [-0.0005555555555555556, 0.0, 0.0, 0.0005555555555555556], [1.0, 1.0], [0.053316405, -42.436099256]),
+            ("RA---ZEA", "DEC--ZEA", [0.001, -42.32], f64::NAN, [-0.0005555555555555556, 0.0, 0.0, 0.0005555555555555556], [400.0, 300.0], [359.753622687, -42.269734002]),
+        ];
+
+        let empty = String::new();
+
+        for (ctype1, ctype2, crval, cdelt, cd, pixel, world) in cases {
+            let mut fits = FITS::new(&empty, &empty, &empty);
+            fits.ctype1 = ctype1.to_string();
+            fits.ctype2 = ctype2.to_string();
+            [fits.crval1, fits.crval2] = crval;
+            [fits.crpix1, fits.crpix2] = [70.5, 210.0];
+            [fits.cdelt1, fits.cdelt2] = [-cdelt, cdelt];
+            [fits.cd1_1, fits.cd1_2, fits.cd2_1, fits.cd2_2] = cd;
+
+            let sky = fits.pix_to_world(pixel[0], pixel[1]);
+            let error = 3600.0 * FITS::angular_distance(sky, (world[0], world[1]));
+            assert!(error < 0.001, "{} {:?}: {} arcsec", ctype1, pixel, error);
+            assert!(sky.0 >= 0.0 && sky.0 < 360.0);
         }
     }
 }

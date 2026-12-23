@@ -2667,83 +2667,112 @@ function inverse_CD_matrix(arcx, arcy) {
     return gridScale;
 }
 
-function CD_matrix(X, Y) {
+// converts image coordinates (0-based, y pointing down) to [longitude, latitude] in radians
+function pix2sky(x, y) {
     let fitsData = fitsContainer[va_count - 1];
 
     if (fitsData == null)
-        return;
+        return [null, null];
 
-    var CRPIX1 = fitsData.CRPIX1;
-    var CRPIX2 = fitsData.CRPIX2;
+    // FITS pixels are 1-based, y pointing up
+    let dx = x + 1 - fitsData.CRPIX1;
+    let dy = fitsData.height - y - fitsData.CRPIX2;
 
-    var CRVAL1 = fitsData.CRVAL1;
-    var CRVAL2 = fitsData.CRVAL2;
+    // the CD matrix takes precedence over CDELT
+    let CD1_1 = fitsData.CD1_1, CD1_2 = fitsData.CD1_2;
+    let CD2_1 = fitsData.CD2_1, CD2_2 = fitsData.CD2_2;
 
-    //console.log(CRPIX1, CRVAL1, CRPIX2, CRVAL2) ;
+    if (!(CD1_1 * CD2_2 - CD1_2 * CD2_1)) {
+        CD1_1 = fitsData.CDELT1; CD1_2 = 0;
+        CD2_1 = 0; CD2_2 = fitsData.CDELT2;
+    }
 
-    //convert to radians
-    CRVAL1 = CRVAL1 / toDegrees;
-    CRVAL2 = CRVAL2 / toDegrees;
+    if (!CD1_1 && !CD1_2 || !CD2_1 && !CD2_2)
+        return [null, null];
 
-    var CD1_1 = fitsData.CD1_1;
-    var CD1_2 = fitsData.CD1_2;
-    var CD2_1 = fitsData.CD2_1;
-    var CD2_2 = fitsData.CD2_2;
+    // the projection plane coordinates [radians]
+    let xi = (CD1_1 * dx + CD1_2 * dy) / toDegrees;
+    let eta = (CD2_1 * dx + CD2_2 * dy) / toDegrees;
 
-    var x = CD1_1 * (X - CRPIX1) + CD1_2 * (Y - CRPIX2);
-    var y = CD2_1 * (X - CRPIX1) + CD2_2 * (Y - CRPIX2);
+    let lon0 = fitsData.CRVAL1 / toDegrees;
+    let lat0 = fitsData.CRVAL2 / toDegrees;
 
-    //convert to radians
-    x = x / toDegrees;
-    y = y / toDegrees;
+    let lon = lon0 + xi;
+    let lat = lat0 + eta;
 
-    //console.log("x: ", x, "y: ", y, "X: ", X, "Y: ", Y) ;
+    let projection = fitsData.CTYPE1.substr(5, 3);
+    let r = Math.hypot(xi, eta);
+    let c = null; // the angular distance from the reference point
 
-    var a = Math.atan((x / Math.cos(CRVAL2)) / (1 - y * Math.tan(CRVAL2)));
-    var ra = a + CRVAL1;
-    var dec = Math.atan((y + Math.tan(CRVAL2)) * Math.cos(a) / (1 - y * Math.tan(CRVAL2)));
+    switch (projection) {
+        case "SIN": case "NCP":
+            c = Math.asin(r);
+            break;
+        case "ARC":
+            c = r;
+            break;
+        case "STG":
+            c = 2 * Math.atan(r / 2);
+            break;
+        case "ZEA":
+            c = 2 * Math.asin(r / 2);
+            break;
+        case "TAN": case "TPV": case "TNX": case "ZPN": // the distortions are ignored
+            c = Math.atan(r);
+            break;
+        case "SFL": case "GLS":
+            lon = lon0 + xi / Math.cos(lat);
+            break;
+        default: // linear
+            break;
+    }
 
-    var newradec = new Array(ra, dec);
+    if (c != null && r > 0) {
+        let u = xi / r * Math.sin(c);
+        let v = eta / r * Math.sin(c);
+        let w = Math.cos(c);
 
-    //console.log(RadiansPrintHMS(ra), RadiansPrintDMS(dec)) ;
+        lon = lon0 + Math.atan2(u, w * Math.cos(lat0) - v * Math.sin(lat0));
+        lat = Math.asin(clamp(w * Math.sin(lat0) + v * Math.cos(lat0), -1, 1));
+    }
 
-    return newradec;
+    // wrap the longitude to [0, 360) degrees
+    lon = lon % (2 * Math.PI);
+    if (lon < 0)
+        lon += 2 * Math.PI;
+
+    return [lon, lat];
 }
 
-function x2hms(x) {
+// converts a position within the image rectangle, rotated clockwise by angle [radians],
+// to image coordinates; u and v range from -1 to 1 (left to right, top to bottom)
+function rotated_position(u, v, angle) {
     let fitsData = fitsContainer[va_count - 1];
+    let image_bounding_dims = imageContainer[va_count - 1].image_bounding_dims;
+    let imageCanvas = imageContainer[va_count - 1].imageCanvas;
 
-    if (fitsData == null)
-        return "";
+    let rx = (image_bounding_dims.width - 1) / 2;
+    let ry = (image_bounding_dims.height - 1) / 2;
 
-    if (fitsData.CDELT1 != null)
-        return RadiansPrintHMS((fitsData.CRVAL1 + (x - fitsData.CRPIX1) * fitsData.CDELT1) / toDegrees);
-    else
-        throw "CDELT1 is not available";
+    let dx = u * rx * Math.cos(angle) - v * ry * Math.sin(angle);
+    let dy = u * rx * Math.sin(angle) + v * ry * Math.cos(angle);
+
+    return {
+        x: (image_bounding_dims.x1 + rx + dx) * fitsData.width / imageCanvas.width,
+        y: (image_bounding_dims.y1 + ry + dy) * fitsData.height / imageCanvas.height
+    };
+}
+
+function x2hms(x, y) {
+    return RadiansPrintHMS(pix2sky(x, y)[0]);
 };
 
-function x2dms(x) {
-    let fitsData = fitsContainer[va_count - 1];
-
-    if (fitsData == null)
-        return "";
-
-    if (fitsData.CDELT1 != null)
-        return RadiansPrintDMS((fitsData.CRVAL1 + (x - fitsData.CRPIX1) * fitsData.CDELT1) / toDegrees);
-    else
-        throw "CDELT1 is not available";
+function x2dms(x, y) {
+    return RadiansPrintDMS(pix2sky(x, y)[0]);
 };
 
-function y2dms(y) {
-    let fitsData = fitsContainer[va_count - 1];
-
-    if (fitsData == null)
-        return "";
-
-    if (fitsData.CDELT2 != null)
-        return RadiansPrintDMS((fitsData.CRVAL2 + (fitsData.height - y - fitsData.CRPIX2) * fitsData.CDELT2) / toDegrees);
-    else
-        throw "CDELT2 is not available";
+function y2dms(x, y) {
+    return RadiansPrintDMS(pix2sky(x, y)[1]);
 };
 
 function display_scale_info() {
@@ -2992,17 +3021,19 @@ function display_gridlines() {
                 var imageCanvas = imageContainer[va_count - 1].imageCanvas;
                 var tmp = image_bounding_dims.x1 + d * (image_bounding_dims.width - 1);
                 var orig_x = tmp * fitsData.width / imageCanvas.width;
+                // the labels are drawn along the top edge
+                var orig_y = image_bounding_dims.y1 * fitsData.height / imageCanvas.height;
 
                 try {
                     if (fitsData.CTYPE1.indexOf("RA") > -1) {
                         if (coordsFmt == 'DMS')
-                            return x2dms(orig_x);
+                            return x2dms(orig_x, orig_y);
                         else
-                            return x2hms(orig_x);
+                            return x2hms(orig_x, orig_y);
                     }
 
                     if (fitsData.CTYPE1.indexOf("GLON") > -1 || fitsData.CTYPE1.indexOf("ELON") > -1)
-                        return x2dms(orig_x);
+                        return x2dms(orig_x, orig_y);
                 }
                 catch (err) {
                     console.log(err);
@@ -3040,17 +3071,19 @@ function display_gridlines() {
                 var imageCanvas = imageContainer[va_count - 1].imageCanvas;
                 var tmp = image_bounding_dims.x1 + d * (image_bounding_dims.width - 1);
                 var orig_x = tmp * fitsData.width / imageCanvas.width;
+                // the labels are drawn along the bottom edge
+                var orig_y = (image_bounding_dims.y1 + image_bounding_dims.height - 1) * fitsData.height / imageCanvas.height;
 
                 try {
                     if (fitsData.CTYPE1.indexOf("RA") > -1) {
                         if (coordsFmt == 'DMS')
-                            return x2dms(orig_x);
+                            return x2dms(orig_x, orig_y);
                         else
-                            return x2hms(orig_x);
+                            return x2hms(orig_x, orig_y);
                     }
 
                     if (fitsData.CTYPE1.indexOf("GLON") > -1 || fitsData.CTYPE1.indexOf("ELON") > -1)
-                        return x2dms(orig_x);
+                        return x2dms(orig_x, orig_y);
                 }
                 catch (err) {
                     console.log(err);
@@ -3079,47 +3112,7 @@ function display_gridlines() {
     }
 
 	// Add the Y Axis
-	/*if (!composite_view) {
-		var yAxis = d3.axisRight(y)
-			.tickSize(width)
-			.tickFormat(function (d) {
-				if (d == 0.0 || d == 1.0)
-					return "";
-
-				var image_bounding_dims = imageContainer[va_count - 1].image_bounding_dims;
-				var imageCanvas = imageContainer[va_count - 1].imageCanvas;
-				var tmp = image_bounding_dims.y1 + d * (image_bounding_dims.height - 1);
-				var orig_y = tmp * fitsData.height / imageCanvas.height;
-
-				try {
-					return y2dms(orig_y);
-				}
-				catch (err) {
-					console.log(err);
-				}
-
-				return "";
-			});
-
-		svg.append("g")
-			.attr("class", "gridlines")
-			.attr("id", "dec_axis")
-			.style("fill", fillColour)
-			.style("stroke", strokeColour)
-			.style("stroke-width", 1.0)
-			.attr("opacity", 1.0)
-			.attr("transform", "translate(" + (x_offset) + ",0)")
-			.call(yAxis)
-			.selectAll("text")
-			.attr("y", 0)
-			.attr("x", 0)
-			.style("fill", fillColour)
-			.attr("dx", "-.35em")
-			//.attr("dy", "-0.35em")
-			//.attr("transform", "rotate(-45)")
-			.style("text-anchor", "end");//was end, dx -.35, dy 0
-	}
-	else*/ {
+    {
         var yAxis = d3.axisLeft(y)
             .tickSize(width)
             .tickFormat(function (d) {
@@ -3130,9 +3123,11 @@ function display_gridlines() {
                 var imageCanvas = imageContainer[va_count - 1].imageCanvas;
                 var tmp = image_bounding_dims.y1 + d * (image_bounding_dims.height - 1);
                 var orig_y = tmp * fitsData.height / imageCanvas.height;
+                // the labels are drawn along the right edge
+                var orig_x = (image_bounding_dims.x1 + image_bounding_dims.width - 1) * fitsData.width / imageCanvas.width;
 
                 try {
-                    return y2dms(orig_y);
+                    return y2dms(orig_x, orig_y);
                 }
                 catch (err) {
                     console.log(err);
@@ -3191,11 +3186,8 @@ function display_cd_gridlines() {
         if (isNaN(gridScale[i]))
             throw "CD matrix is not available";
 
-    // Extract the image rotation angle (CROTA2) from the CD matrix.
-    // CD = R(θ) · S where S = diag(CDELT1, CDELT2), so:
-    //   CD1_1 = CDELT1·cos(θ), CD2_1 = CDELT1·sin(θ)
-    // With CDELT1 < 0 (standard): θ = atan2(-CD2_1, -CD1_1)
-    var angle = Math.atan2(-fitsData.CD2_1, -fitsData.CD1_1) * toDegrees;
+    // the position angle of North (degrees clockwise from screen-up), so that the grid follows RA/Dec
+    var angle = gridScale[2];
     var angleRad = angle / toDegrees;
 
     var label_angle = -45;
@@ -3272,21 +3264,9 @@ function display_cd_gridlines() {
                 if (d == -1.0 || d == 1.0)
                     return "";
 
-                var image_bounding_dims = imageContainer[va_count - 1].image_bounding_dims;
-                var imageCanvas = imageContainer[va_count - 1].imageCanvas;
-
-                var dx = d * Math.cos(angleRad);
-                var dy = d * Math.sin(angleRad);
-
-                //convert dx, dy to a 0 .. 1 range
-                var tmpx = image_bounding_dims.x1 + (dx + 1) / 2 * (image_bounding_dims.width - 1);
-                var tmpy = image_bounding_dims.y1 + (dy + 1) / 2 * (image_bounding_dims.height - 1);
-
-                var orig_x = tmpx * fitsData.width / imageCanvas.width;
-                var orig_y = tmpy * fitsData.height / imageCanvas.height;
-
-                //use the CD scale matrix
-                let radec = CD_matrix(orig_x, fitsData.height - orig_y);
+                // the labels are drawn along the top edge
+                let pos = rotated_position(d, -1, angleRad);
+                let radec = pix2sky(pos.x, pos.y);
 
                 if (fitsData.CTYPE1.indexOf("RA") > -1) {
                     if (coordsFmt == 'DMS')
@@ -3326,21 +3306,9 @@ function display_cd_gridlines() {
                 if (d == -1.0 || d == 1.0)
                     return "";
 
-                var image_bounding_dims = imageContainer[va_count - 1].image_bounding_dims;
-                var imageCanvas = imageContainer[va_count - 1].imageCanvas;
-
-                var dx = d * Math.cos(angleRad);
-                var dy = d * Math.sin(angleRad);
-
-                //convert dx, dy to a 0 .. 1 range
-                var tmpx = image_bounding_dims.x1 + (dx + 1) / 2 * (image_bounding_dims.width - 1);
-                var tmpy = image_bounding_dims.y1 + (dy + 1) / 2 * (image_bounding_dims.height - 1);
-
-                var orig_x = tmpx * fitsData.width / imageCanvas.width;
-                var orig_y = tmpy * fitsData.height / imageCanvas.height;
-
-                //use the CD scale matrix
-                let radec = CD_matrix(orig_x, fitsData.height - orig_y);
+                // the labels are drawn along the bottom edge
+                let pos = rotated_position(d, 1, angleRad);
+                let radec = pix2sky(pos.x, pos.y);
 
                 if (fitsData.CTYPE1.indexOf("RA") > -1) {
                     if (coordsFmt == 'DMS')
@@ -3375,73 +3343,16 @@ function display_cd_gridlines() {
     }
 
 	// Add the Y Axis
-	/*if (!composite_view) {
-		var yAxis = d3.axisRight(y)
-			.tickSize(width)
-			.tickFormat(function (d) {
-				if (d == -1.0 || d == 1.0)
-					return "";
-
-				var image_bounding_dims = imageContainer[va_count - 1].image_bounding_dims;
-				var imageCanvas = imageContainer[va_count - 1].imageCanvas;
-
-				var dx = d * Math.sin(angle / toDegrees);
-				var dy = d * Math.cos(angle / toDegrees);
-
-				//convert dx, dy to a 0 .. 1 range
-				var tmpx = image_bounding_dims.x1 + (dx + 1) / 2 * (image_bounding_dims.width - 1);
-				var tmpy = image_bounding_dims.y1 + (dy + 1) / 2 * (image_bounding_dims.height - 1);
-
-				var orig_x = tmpx * fitsData.width / imageCanvas.width;
-				var orig_y = tmpy * fitsData.height / imageCanvas.height;
-
-				//use the CD scale matrix
-				let radec = CD_matrix(orig_x, fitsData.height - orig_y);
-
-				if (fitsData.CTYPE2.indexOf("DEC") > -1 || fitsData.CTYPE2.indexOf("GLAT") > -1 || fitsData.CTYPE2.indexOf("ELAT") > -1)
-					return RadiansPrintDMS(radec[1]);
-				else return "";
-			});
-
-		svg.append("g")
-			.attr("class", "gridlines")
-			.attr("id", "dec_axis")
-			.style("fill", fillColour)
-			.style("stroke", strokeColour)
-			.style("stroke-width", 1.0)
-			.attr("opacity", 1.0)
-			.attr("transform", " translate(" + (x_offset) + "," + (y_offset) + ")" + ' rotate(' + angle + ' ' + (width / 2) + ' ' + (height / 2) + ')')
-			.call(yAxis)
-			.selectAll("text")
-			.attr("y", 0)
-			.attr("x", 0)
-			.style("fill", fillColour)
-			.attr("dx", "-.35em")
-			//.attr("dy", "-0.35em")
-			.style("text-anchor", "end");//was end, dx -.35, dy 0
-	}
-	else*/ {
+    {
         var yAxis = d3.axisLeft(y)
             .tickSize(width)
             .tickFormat(function (d) {
                 if (d == -1.0 || d == 1.0)
                     return "";
 
-                var image_bounding_dims = imageContainer[va_count - 1].image_bounding_dims;
-                var imageCanvas = imageContainer[va_count - 1].imageCanvas;
-
-                var dx = d * Math.sin(angleRad);
-                var dy = d * Math.cos(angleRad);
-
-                //convert dx, dy to a 0 .. 1 range
-                var tmpx = image_bounding_dims.x1 + (dx + 1) / 2 * (image_bounding_dims.width - 1);
-                var tmpy = image_bounding_dims.y1 + (dy + 1) / 2 * (image_bounding_dims.height - 1);
-
-                var orig_x = tmpx * fitsData.width / imageCanvas.width;
-                var orig_y = tmpy * fitsData.height / imageCanvas.height;
-
-                //use the CD scale matrix
-                let radec = CD_matrix(orig_x, fitsData.height - orig_y);
+                // the labels are drawn along the right edge
+                let pos = rotated_position(1, d, angleRad);
+                let radec = pix2sky(pos.x, pos.y);
 
                 if (fitsData.CTYPE2.indexOf("DEC") > -1 || fitsData.CTYPE2.indexOf("GLAT") > -1 || fitsData.CTYPE2.indexOf("ELAT") > -1)
                     return RadiansPrintDMS(radec[1]);
@@ -3853,11 +3764,13 @@ function display_dataset_info() {
     else
       xradec = new Array(null, null);*/
 
+    let centre = pix2sky((fitsData.width - 1) / 2, (fitsData.height - 1) / 2);
+
     if (fitsData.CTYPE1.indexOf("RA") > -1 || fitsData.CTYPE1.indexOf("GLON") > -1 || fitsData.CTYPE1.indexOf("ELON") > -1)
-        xradec[0] = (fitsData.CRVAL1 + (fitsData.width / 2 - fitsData.CRPIX1) * fitsData.CDELT1) / toDegrees;
+        xradec[0] = centre[0];
 
     if (fitsData.CTYPE2.indexOf("DEC") > -1 || fitsData.CTYPE2.indexOf("GLAT") > -1 || fitsData.CTYPE2.indexOf("ELAT") > -1)
-        xradec[1] = (fitsData.CRVAL2 + (fitsData.height - fitsData.height / 2 - fitsData.CRPIX2) * fitsData.CDELT2) / toDegrees;
+        xradec[1] = centre[1];
 
     try {
         d3.select("#information").remove();
@@ -8721,60 +8634,31 @@ function setup_image_selection_index(index, topx, topy, img_width, img_height) {
 
                 if (fitsData.CTYPE1.indexOf("RA") > -1) {
                     if (coordsFmt == 'DMS')
-                        raText = 'α: ' + x2dms(orig_x);
+                        raText = 'α: ' + x2dms(orig_x, orig_y);
                     else
-                        raText = 'α: ' + x2hms(orig_x);
+                        raText = 'α: ' + x2hms(orig_x, orig_y);
                 }
 
                 if (fitsData.CTYPE1.indexOf("GLON") > -1)
-                    raText = 'l: ' + x2dms(orig_x);
+                    raText = 'l: ' + x2dms(orig_x, orig_y);
 
                 if (fitsData.CTYPE1.indexOf("ELON") > -1)
-                    raText = 'λ: ' + x2dms(orig_x);
+                    raText = 'λ: ' + x2dms(orig_x, orig_y);
 
                 if (fitsData.CTYPE2.indexOf("DEC") > -1)
-                    decText = 'δ: ' + y2dms(orig_y);
+                    decText = 'δ: ' + y2dms(orig_x, orig_y);
 
                 if (fitsData.CTYPE2.indexOf("GLAT") > -1)
-                    decText = 'b: ' + y2dms(orig_y);
+                    decText = 'b: ' + y2dms(orig_x, orig_y);
 
                 if (fitsData.CTYPE2.indexOf("ELAT") > -1)
-                    decText = 'β: ' + y2dms(orig_y);
+                    decText = 'β: ' + y2dms(orig_x, orig_y);
 
                 d3.select("#ra").text(raText);
                 d3.select("#dec").text(decText);
             }
             catch (err) {
-                //use the CD scale matrix
-                let radec = CD_matrix(orig_x, fitsData.height - orig_y);
-
-                let raText = 'RA N/A';
-                let decText = 'DEC N/A';
-
-                if (fitsData.CTYPE1.indexOf("RA") > -1) {
-                    if (coordsFmt == 'DMS')
-                        raText = 'α: ' + RadiansPrintDMS(radec[0]);
-                    else
-                        raText = 'α: ' + RadiansPrintHMS(radec[0]);
-                }
-
-                if (fitsData.CTYPE1.indexOf("GLON") > -1)
-                    raText = 'l: ' + RadiansPrintDMS(radec[0]);
-
-                if (fitsData.CTYPE1.indexOf("ELON") > -1)
-                    raText = 'λ: ' + RadiansPrintDMS(radec[0]);
-
-                if (fitsData.CTYPE2.indexOf("DEC") > -1)
-                    decText = 'δ: ' + RadiansPrintDMS(radec[1]);
-
-                if (fitsData.CTYPE2.indexOf("GLAT") > -1)
-                    decText = 'b: ' + RadiansPrintDMS(radec[1]);
-
-                if (fitsData.CTYPE2.indexOf("ELAT") > -1)
-                    decText = 'β: ' + RadiansPrintDMS(radec[1]);
-
-                d3.select("#ra").text(raText);
-                d3.select("#dec").text(decText);
+                console.log(err);
             }
         });
 
@@ -9219,60 +9103,31 @@ function setup_image_selection() {
 
                 if (fitsData.CTYPE1.indexOf("RA") > -1) {
                     if (coordsFmt == 'DMS')
-                        raText = 'α: ' + x2dms(orig_x);
+                        raText = 'α: ' + x2dms(orig_x, orig_y);
                     else
-                        raText = 'α: ' + x2hms(orig_x);
+                        raText = 'α: ' + x2hms(orig_x, orig_y);
                 }
 
                 if (fitsData.CTYPE1.indexOf("GLON") > -1)
-                    raText = 'l: ' + x2dms(orig_x);
+                    raText = 'l: ' + x2dms(orig_x, orig_y);
 
                 if (fitsData.CTYPE1.indexOf("ELON") > -1)
-                    raText = 'λ: ' + x2dms(orig_x);
+                    raText = 'λ: ' + x2dms(orig_x, orig_y);
 
                 if (fitsData.CTYPE2.indexOf("DEC") > -1)
-                    decText = 'δ: ' + y2dms(orig_y);
+                    decText = 'δ: ' + y2dms(orig_x, orig_y);
 
                 if (fitsData.CTYPE2.indexOf("GLAT") > -1)
-                    decText = 'b: ' + y2dms(orig_y);
+                    decText = 'b: ' + y2dms(orig_x, orig_y);
 
                 if (fitsData.CTYPE2.indexOf("ELAT") > -1)
-                    decText = 'β: ' + y2dms(orig_y);
+                    decText = 'β: ' + y2dms(orig_x, orig_y);
 
                 d3.select("#ra").text(raText);
                 d3.select("#dec").text(decText);
             }
             catch (err) {
-                //use the CD scale matrix
-                let radec = CD_matrix(orig_x, fitsData.height - orig_y);
-
-                let raText = 'RA N/A';
-                let decText = 'DEC N/A';
-
-                if (fitsData.CTYPE1.indexOf("RA") > -1) {
-                    if (coordsFmt == 'DMS')
-                        raText = 'α: ' + RadiansPrintDMS(radec[0]);
-                    else
-                        raText = 'α: ' + RadiansPrintHMS(radec[0]);
-                }
-
-                if (fitsData.CTYPE1.indexOf("GLON") > -1)
-                    raText = 'l: ' + RadiansPrintDMS(radec[0]);
-
-                if (fitsData.CTYPE1.indexOf("ELON") > -1)
-                    raText = 'λ: ' + RadiansPrintDMS(radec[0]);
-
-                if (fitsData.CTYPE2.indexOf("DEC") > -1)
-                    decText = 'δ: ' + RadiansPrintDMS(radec[1]);
-
-                if (fitsData.CTYPE2.indexOf("GLAT") > -1)
-                    decText = 'b: ' + RadiansPrintDMS(radec[1]);
-
-                if (fitsData.CTYPE2.indexOf("ELAT") > -1)
-                    decText = 'β: ' + RadiansPrintDMS(radec[1]);
-
-                d3.select("#ra").text(raText);
-                d3.select("#dec").text(decText);
+                console.log(err);
             }
 
             //for each image
