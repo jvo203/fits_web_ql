@@ -1,5 +1,5 @@
 function get_js_version() {
-    return "JS2026-12-23.1";
+    return "JS2026-12-23.2";
 }
 
 // local files have a unique "~<hash>" suffix in their dataset id
@@ -3111,7 +3111,7 @@ function display_gridlines() {
             .style("text-anchor", "middle");
     }
 
-	// Add the Y Axis
+    // Add the Y Axis
     {
         var yAxis = d3.axisLeft(y)
             .tickSize(width)
@@ -3342,7 +3342,7 @@ function display_cd_gridlines() {
             .style("text-anchor", "middle");
     }
 
-	// Add the Y Axis
+    // Add the Y Axis
     {
         var yAxis = d3.axisLeft(y)
             .tickSize(width)
