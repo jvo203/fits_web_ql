@@ -2917,7 +2917,7 @@ lazy_static! {
 #[cfg(feature = "jvo")]
 static LOG_DIRECTORY: &'static str = "LOGS";
 
-static SERVER_STRING: &'static str = "FITSWebQL v4.5.16";
+static SERVER_STRING: &'static str = "FITSWebQL v4.5.17";
 static VERSION_STRING: &'static str = "R/SV2026-12-23.0";
 static WASM_STRING: &'static str = "WASM2025-01-20.0";
 static FPZIP_STRING: &'static str = "WASM2025-01-20.0";
