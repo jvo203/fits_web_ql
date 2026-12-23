@@ -1,5 +1,5 @@
 function get_js_version() {
-    return "JS2026-12-23.0";
+    return "JS2026-12-23.1";
 }
 
 // local files have a unique "~<hash>" suffix in their dataset id
@@ -7668,7 +7668,7 @@ function go_to_splatalogue() {
     var fmin = freq - offset;//[GHz]
     var fmax = freq + offset;//[GHz]
 
-    var url = "http://www.cv.nrao.edu/php/splat/sp_basic.php?el1=el1&el2=el2&ls1=ls1&ls5=ls5&displayRecomb=displayRecomb&displayLovas=displayLovas&displaySLAIM=displaySLAIM&displayJPL=displayJPL&displayCDMS=displayCDMS&displayToyaMA=displayToyaMA&displayOSU=displayOSU&displayLisa=displayLisa&displayRFI=displayRFI&data_version=v3.0&no_atmospheric=no_atmospheric&no_potential=no_potential&no_probable=no_probable&include_only_nrao=include_only_nrao&show_orderedfreq_only=show_orderedfreq_only&chemical_name=&band=any&z=&energy_range_from=&energy_range_to=&energy_range_type=el_cm1&frequency_units=GHz&from=" + fmin + "&to=" + fmax + "&submit=Search";
+    var url = "https://www.cv.nrao.edu/php/splat/sp_basic.php?el1=el1&el2=el2&ls1=ls1&ls5=ls5&displayRecomb=displayRecomb&displayLovas=displayLovas&displaySLAIM=displaySLAIM&displayJPL=displayJPL&displayCDMS=displayCDMS&displayToyaMA=displayToyaMA&displayOSU=displayOSU&displayLisa=displayLisa&displayRFI=displayRFI&data_version=v3.0&no_atmospheric=no_atmospheric&no_potential=no_potential&no_probable=no_probable&include_only_nrao=include_only_nrao&show_orderedfreq_only=show_orderedfreq_only&chemical_name=&band=any&z=&energy_range_from=&energy_range_to=&energy_range_type=el_cm1&frequency_units=GHz&from=" + fmin + "&to=" + fmax + "&submit=Search";
 
     var win = window.open(url, '_blank');
 
