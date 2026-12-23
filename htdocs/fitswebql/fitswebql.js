@@ -1,5 +1,5 @@
 function get_js_version() {
-    return "JS2026-12-22.4";
+    return "JS2026-12-23.0";
 }
 
 // local files have a unique "~<hash>" suffix in their dataset id
@@ -11036,23 +11036,23 @@ function display_menu() {
         if (window.location.search.indexOf('ALMA') > 0 || window.location.search.indexOf('ALMB') > 0) {
             // ALMA
             if (datasetId.localeCompare("ALMA01000000") < 0)
-                url = "http://jvo.nao.ac.jp/portal/alma/sv.do?action=download.fits&dataId=";
+                url = "https://jvo.nao.ac.jp/portal/alma/sv.do?action=download.fits&dataId=";
             else
-                url = "http://jvo.nao.ac.jp/portal/alma/archive.do?action=download.fits&dataId=";
+                url = "https://jvo.nao.ac.jp/portal/alma/archive.do?action=download.fits&dataId=";
 
             url += datasetId + '_00_00_00';
         } else if (window.location.search.indexOf('FGN') > 0) {
             // FUGIN
-            url = "http://jvo.nao.ac.jp/portal/nobeyama/fugin/download.do?action=download.fits&dataId=" + datasetId;
+            url = "https://jvo.nao.ac.jp/portal/nobeyama/fugin/download.do?action=download.fits&dataId=" + datasetId;
         } else if (window.location.search.indexOf('CMG') > 0) {
             // COMING
-            url = "http://jvo.nao.ac.jp/portal/nobeyama/coming/download.do?action=download.fits&dataId=" + datasetId;
+            url = "https://jvo.nao.ac.jp/portal/nobeyama/coming/download.do?action=download.fits&dataId=" + datasetId;
         } else if (window.location.search.indexOf('SFP') > 0) {
             // SFP
-            url = "http://jvo.nao.ac.jp/portal/nobeyama/sfp/download.do?action=download.fits&dataId=" + datasetId;
+            url = "https://jvo.nao.ac.jp/portal/nobeyama/sfp/download.do?action=download.fits&dataId=" + datasetId;
         } else if (window.location.search.indexOf('NROA') > 0) {
             // NRO45M
-            url = "http://jvo.nao.ac.jp/portal/nobeyama/archive/download.do?action=download.fits&dataId=" + datasetId;
+            url = "https://jvo.nao.ac.jp/portal/nobeyama/archive/download.do?action=download.fits&dataId=" + datasetId;
         }
 
         fitsDropdown.append("li")
