@@ -2917,8 +2917,8 @@ lazy_static! {
 #[cfg(feature = "jvo")]
 static LOG_DIRECTORY: &'static str = "LOGS";
 
-static SERVER_STRING: &'static str = "FITSWebQL v4.5.17";
-static VERSION_STRING: &'static str = "R/SV2026-12-23.0";
+static SERVER_STRING: &'static str = "FITSWebQL v4.5.18";
+static VERSION_STRING: &'static str = "R/SV2026-12-24.0";
 static WASM_STRING: &'static str = "WASM2025-01-20.0";
 static FPZIP_STRING: &'static str = "WASM2025-01-20.0";
 
@@ -5139,16 +5139,23 @@ fn http_fits_response(
         var idleSearch = -1;     
         var idleResize = -1;
         window.onresize = resizeMe;
-        window.onbeforeunload = function() {            
+        // use 'pagehide', not 'beforeunload': the latter also fires when a download link
+        // is clicked, permanently closing the WebSockets of a page that stays open
+        window.addEventListener('pagehide', function(event) {
+            // the page may be restored from the back/forward cache
+            if(event.persisted)
+                return;
+
             if(wsConn != null)
             {
-                for(let i=0;i<va_count;i++)
-                    wsConn[i].close();
+                for(let i=0;i<wsConn.length;i++)
+                    if(wsConn[i] != null)
+                        wsConn[i].close();
             }
 
             if(wsVideo != null)
                 wsVideo.close();
-        };
+        });
         mainRenderer();
     </script>\n",
     );
