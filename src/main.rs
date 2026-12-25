@@ -2918,7 +2918,7 @@ lazy_static! {
 static LOG_DIRECTORY: &'static str = "LOGS";
 
 static SERVER_STRING: &'static str = "FITSWebQL v4.5.18";
-static VERSION_STRING: &'static str = "R/SV2026-12-24.0";
+static VERSION_STRING: &'static str = "R/SV2026-12-25.0";
 static WASM_STRING: &'static str = "WASM2025-01-20.0";
 static FPZIP_STRING: &'static str = "WASM2025-01-20.0";
 
@@ -3954,6 +3954,31 @@ impl Stream for FITSDataStream {
     }
 }
 
+/// decides whether a response is worth compressing, based on its Content-Type
+/// (replaces the default actix-web rule, which only skips videos and non-SVG images)
+fn should_compress(content_type: Option<&HeaderValue>) -> bool {
+    let Some(content_type) = content_type.and_then(|x| x.to_str().ok()) else {
+        return true;
+    };
+
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    match mime.as_str() {
+        "image/svg+xml" => true,
+        "application/force-download" // FITS and tar downloads
+        | "application/octet-stream" // IMAGECACHE .img files
+        | "application/pdf"
+        | "application/font-woff"
+        | "font/woff2" => false,
+        _ => !mime.starts_with("image/") && !mime.starts_with("video/"),
+    }
+}
+
 async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
     /*#[cfg(not(feature = "jvo"))]
     let dataset = "filename";
@@ -4273,7 +4298,6 @@ async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
                     .append_header(("Pragma", "no-cache"))
                     .append_header(("Expires", "0"))
                     .content_type("application/force-download")
-                    .append_header(("Content-Encoding", "identity")) // disable compression
                     .append_header(("Content-Disposition", disposition_filename))
                     .append_header(("Content-Transfer-Encoding", "binary"))
                     .append_header(("Accept-Ranges", "bytes"))
@@ -4366,7 +4390,6 @@ async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
                             .append_header(("Pragma", "no-cache"))
                             .append_header(("Expires", "0"))
                             .content_type("application/force-download")
-                            .append_header(("Content-Encoding", "identity")) // disable compression
                             .append_header(("Content-Disposition", disposition_filename))
                             .append_header(("Content-Transfer-Encoding", "binary"))
                             .append_header(("Accept-Ranges", "bytes"))
@@ -4396,7 +4419,6 @@ async fn get_fits(query: web::Query<HashMap<String, String>>) -> HttpResponse {
                             .append_header(("Pragma", "no-cache"))
                             .append_header(("Expires", "0"))
                             .content_type("application/force-download")
-                            .append_header(("Content-Encoding", "identity")) // disable compression
                             .append_header(("Content-Disposition", disposition_filename))
                             .append_header(("Content-Transfer-Encoding", "binary"))
                             .append_header(("Accept-Ranges", "bytes"))
@@ -4697,6 +4719,56 @@ fn dataset_name(id: &str) -> &str {
             name
         }
         _ => id,
+    }
+}
+
+#[cfg(test)]
+mod compression_tests {
+    use super::*;
+    use actix_web::test;
+
+    #[actix_web::test]
+    async fn skips_already_compressed_content() {
+        async fn reply(mime: web::Path<String>) -> HttpResponse {
+            let chunk = Ok::<_, Error>(Bytes::from(vec![0u8; 4096]));
+
+            HttpResponse::Ok()
+                .content_type(mime.into_inner())
+                .streaming(futures::stream::iter([chunk]))
+        }
+
+        let app = test::init_service(
+            App::new()
+                .wrap(Compress::default().with_predicate(should_compress))
+                .route("/{mime:.*}", web::get().to(reply)),
+        )
+        .await;
+
+        for (mime, compressed) in [
+            ("application/force-download", false),
+            ("application/octet-stream", false),
+            ("application/pdf", false),
+            ("font/woff2", false),
+            ("image/png", false),
+            ("video/mp4", false),
+            ("image/svg+xml", true),
+            ("text/html; charset=utf-8", true),
+            ("application/json", true),
+            ("application/wasm", true),
+        ] {
+            let req = test::TestRequest::with_uri(&format!("/{}", mime.replace(' ', "%20")))
+                .insert_header(("Accept-Encoding", "br"))
+                .to_request();
+            let res = test::call_service(&app, req).await;
+
+            assert_eq!(res.status(), StatusCode::OK, "{}", mime);
+            assert_eq!(
+                res.headers().contains_key("Content-Encoding"),
+                compressed,
+                "{}",
+                mime
+            );
+        }
     }
 }
 
@@ -5489,7 +5561,7 @@ async fn main() {
                     .exclude(format!("/{}/get_image", actix_server_path))
                     .exclude(format!("/{}/get_spectrum", actix_server_path))
                 )
-                .wrap(Compress::default())
+                .wrap(Compress::default().with_predicate(should_compress))
                 .route("/{path}/FITSWebQL.html", web::get().to(fitswebql_entry))
                 .service(web::resource("/{path}/websocket/{id}").to(websocket_entry))                
                 .configure(|_cfg| {
